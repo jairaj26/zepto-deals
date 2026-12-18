@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zepto Deals Tracker & Product Sorter
 // @namespace    https://github.com/jairaj26/zepto-deals
-// @version      1.0.0
+// @version      1.1.0
 // @description  Find 70%+ deals, browse subcategories, sort by discount, and view products in a clean 5-column grid on Zepto.
 // @author       jairaj26
 // @match        *://*.zepto.com/*
@@ -33,12 +33,13 @@
 
   // ================== Config ==================
   const STORE_KEY = 'zdeals:store';
-  const CATEGORIES_KEY = 'zdeals:categories';
+  const CATEGORIES_KEY = 'zdeals:categories:v2';
   const SUBCATS_PREFIX = 'zdeals:subcategories:';
   const CATEGORY_TTL_MS = 7 * 24 * 60 * 60 * 1000; 
   const MAX_SELECTED_PER_CATEGORY = 2; // Strict limit: max 2 subcategories per category
-  const MAX_PAGES_PER_SUBCAT = 20;
+  const MAX_PAGES_PER_SUBCAT = 10;
   const ALL_CATEGORIES_LAYOUT_ID = '9277';
+  const DEALS_HUB_LAYOUT_ID = '32927';
   const DEFAULT_LATITUDE = 12.9716; // Generic Central Bengaluru fallback
   const DEFAULT_LONGITUDE = 77.5946;
 
@@ -48,6 +49,15 @@
     subCategoryId: 'f09d83f6-d14b-4402-a12a-a01c7c8738d0',
     slug: 'blockbuster-deals',
     isSpecial: true
+  };
+
+  const DEALS_HUB_CATEGORY = {
+    name: 'Deals Hub (All Categories)',
+    categoryId: 'deals-hub-32927',
+    subCategoryId: DEALS_HUB_LAYOUT_ID,
+    slug: 'deals-32927',
+    isSpecial: true,
+    isDealsHub: true
   };
 
   const BLOCKBUSTER_SUBCATEGORIES = [
@@ -85,18 +95,23 @@
   }
 
   const FALLBACK_STORE_ID = 'c48dd700-4314-4cc1-bffa-e1344e0298dc';
-  const COMPATIBLE_COMPONENTS = ',NEW_BILL_INFO,RE_PROMISE_ETA_ORDER_SCREEN_ENABLED,SUPERSTORE_V1,MANUALLY_APPLIED_DELIVERY_FEE_RECEIVABLE,MARKETPLACE_REPLACEMENT,ZEPTO_PASS:5,CART_REDESIGN_ENABLED,SHIPMENT_WIDGETIZATION_ENABLED,TABBED_CAROUSEL_V2,24X7_ENABLED_V1,PROMO_CASH:0,HOMEPAGE_V2,SUPER_SAVER:1,NO_PLATFORM_CHECK_ENABLED_V2,HP_V4_FEED,GIFT_CARD,SCLP_ADD_MONEY,GIFTING_ENABLED,OFSE,WIDGET_BASED_ETA,PC_REVAMP_1,NEW_ETA_BANNER,NO_COST_EMI_V1,ITEMISATION_ENABLED,SWAP_AND_SAVE_ON_CART,WIDGET_RESTRUCTURE,PRICING_CAMPAIGN_ID,BACHAT_FOR_ALL,TABBED_CAROUSEL_V3,MULTITAB_V2,VERTICAL_FEED_PRODUCT_GRID,CART_LMS:2,SAMPLING_UPSELL_CAMPAIGN,DISCOUNTED_ADDONS_ENABLED,UPSELL_COUPON_SS:0,SIZE_EXCHANGE_ENABLED,ENABLE_FLOATING_CART_BUTTON,SAMPLING_V3,HYBRID_CAMPAIGN,';
+  const APP_VERSION = '18.3.11';
+  const COMPATIBLE_COMPONENTS = 'EXTERNAL_COUPONS,BUNDLE,MULTI_SELLER_ENABLED,ROLLUPS,SCHEDULED_DELIVERY,HOMEPAGE_V2,NEW_ETA_BANNER,VERTICAL_FEED_PRODUCT_GRID,AUTOSUGGESTION_PAGE_ENABLED,AUTOSUGGESTION_PIP,AUTOSUGGESTION_AD_PIP,BOTTOM_NAV_FULL_ICON,COUPON_WIDGET_CART_REVAMP,DELIVERY_UPSELLING_WIDGET,MARKETPLACE_CATEGORY_GRID,NO_PLATFORM_CHECK_ENABLED_V2,SUPER_SAVER:1,SUPERSTORE_V1,PROMO_CASH:0,24X7_ENABLED_V1,TABBED_CAROUSEL_V2,HP_V4_FEED,WIDGET_BASED_ETA,PC_REVAMP_1,NO_COST_EMI_V1,PRE_SEARCH,ITEMISATION_ENABLED,ZEPTO_PASS:5,BACHAT_FOR_ALL,SAMPLING_UPSELL_CAMPAIGN,DISCOUNTED_ADDONS_ENABLED,UPSELL_COUPON_SS:0,ENABLE_FLOATING_CART_BUTTON,FASHION_REVAMP,WIDGET_RESTRUCTURE,MULTITAB_V2,NEW_ROLLUPS_ENABLED,RERANKING_QCL_RELATED_PRODUCTS,PLP_ON_SEARCH,PAAN_BANNER_WIDGETIZED,ROLLUPS_UOM,DYNAMIC_FILTERS,PHARMA_ENABLED,AUTOSUGGESTION_RECIPE_PIP,SEARCH_FILTERS_V1,QUERY_DESCRIPTION_WIDGET,MEDS_WITH_SIMILAR_SALT_WIDGET,SEARCH_RELOOK,FILTER_ATTRIBUTES,LMS_BROWSE,SEARCH_PRODUCT_GRID_V2,L3_UNDERSTANDING_LAYOUT,NEW_BILL_INFO,RE_PROMISE_ETA_ORDER_SCREEN_ENABLED,MANUALLY_APPLIED_DELIVERY_FEE_RECEIVABLE,MARKETPLACE_REPLACEMENT,CART_REDESIGN_ENABLED,SHIPMENT_WIDGETIZATION_ENABLED,GIFT_CARD,SCLP_ADD_MONEY,GIFTING_ENABLED,OFSE,SWAP_AND_SAVE_ON_CART,PRICING_CAMPAIGN_ID,TABBED_CAROUSEL_V3,CART_LMS:2,SIZE_EXCHANGE_ENABLED,SAMPLING_V3,HYBRID_CAMPAIGN,';
 
-  function findStoreId() {
-    const fromCookie = getCookie('store_id') || getCookie('storeId');
-    if (fromCookie && fromCookie.length > 10) return fromCookie;
+  function findStoreIds() {
+    const primary = getCookie('store_id') || getCookie('storeId') || '';
+    const ids = [];
+    if (primary && primary.length > 10) ids.push(primary);
 
     try {
       for (let i = 0; i < localStorage.length; i++) {
         const val = localStorage.getItem(localStorage.key(i));
         if (!val) continue;
         const m = val.match(/"(?:primaryStore|store|primaryStoreId|storeId|store_id)"\s*:\s*(?:\{[^}]*"storeId"\s*:\s*)?"([a-f0-9\-]{36})"/i);
-        if (m && m[1]) return m[1];
+        if (m && m[1] && !ids.includes(m[1])) ids.push(m[1]);
+        const sm = val.match(/"secondaryStore(?:Ids)?"\s*:\s*(?:\[\s*"([a-f0-9\-]{36})"|\{[^}]*"storeId"\s*:\s*"([a-f0-9\-]{36})")/i);
+        const secId = sm && (sm[1] || sm[2]);
+        if (secId && !ids.includes(secId)) ids.push(secId);
       }
     } catch (e) {}
 
@@ -105,11 +120,16 @@
         const val = sessionStorage.getItem(sessionStorage.key(i));
         if (!val) continue;
         const m = val.match(/"store_?id"\s*:\s*"([a-f0-9\-]{36})"/i);
-        if (m && m[1]) return m[1];
+        if (m && m[1] && !ids.includes(m[1])) ids.push(m[1]);
       }
     } catch (e) {}
 
-    return FALLBACK_STORE_ID;
+    if (ids.length === 0) ids.push(FALLBACK_STORE_ID);
+    return { primary: ids[0], storeIds: ids.join(',') };
+  }
+
+  function findStoreId() {
+    return findStoreIds().primary;
   }
 
   function findCsrfSecret() {
@@ -138,15 +158,15 @@
   function getHeadersFromEnv() {
     const xsrf = getCookie('XSRF-TOKEN');
     const csrf = findCsrfSecret();
-    const storeId = findStoreId();
+    const { primary: storeId, storeIds } = findStoreIds();
     const sessionId = getCookie('session_id') || generateUUID();
-    const deviceId = getCookie('unique_browser_id') || generateUUID();
+    const deviceId = getCookie('device_id') || getCookie('unique_browser_id') || generateUUID();
 
     const headers = {
       'accept': 'application/json, text/plain, */*',
       'app_sub_platform': 'WEB',
-      'app_version': '17.6.3',
-      'appversion': '17.6.3',
+      'app_version': APP_VERSION,
+      'appversion': APP_VERSION,
       'auth_from_cookie': 'true',
       'auth_revamp_flow': 'v2',
       'compatible_components': COMPATIBLE_COMPONENTS,
@@ -160,7 +180,7 @@
       'sessionid': sessionId,
       'store_id': storeId,
       'storeid': storeId,
-      'store_ids': storeId,
+      'store_ids': storeIds,
       'x-without-bearer': 'true'
     };
     if (xsrf) headers['x-xsrf-token'] = xsrf;
@@ -170,13 +190,26 @@
 
   async function generateSignedHeaders(method, urlPath, bodyStr) {
     const baseHeaders = capturedHeaders || getHeadersFromEnv();
+    const envStores = findStoreIds();
     const reqId = generateUUID();
-    const deviceId = (baseHeaders && (baseHeaders['device_id'] || baseHeaders['deviceid'])) || getCookie('unique_browser_id') || generateUUID();
-    const xsrfToken = (baseHeaders && baseHeaders['x-xsrf-token']) || getCookie('XSRF-TOKEN') || '';
-    const csrfSecret = (baseHeaders && baseHeaders['x-csrf-secret']) || findCsrfSecret() || '';
-    const storeId = (baseHeaders && (baseHeaders['store_id'] || baseHeaders['storeid'])) || findStoreId();
-    const sessionId = (baseHeaders && (baseHeaders['session_id'] || baseHeaders['sessionid'])) || getCookie('session_id') || generateUUID();
-    const appVersion = (baseHeaders && (baseHeaders['app_version'] || baseHeaders['appversion'])) || '18.1.1';
+    const liveDeviceId = getCookie('device_id') || getCookie('unique_browser_id') || '';
+    const liveXsrfToken = getCookie('XSRF-TOKEN') || '';
+    const liveCsrfSecret = findCsrfSecret() || '';
+    const liveStoreId = getCookie('store_id') || getCookie('storeId') || '';
+    const liveSessionId = getCookie('session_id') || '';
+    const capturedStoreId = (baseHeaders && (baseHeaders['store_id'] || baseHeaders['storeid'])) || '';
+    const storeChanged = Boolean(liveStoreId && capturedStoreId && liveStoreId !== capturedStoreId);
+
+    // Prefer fresh live cookies over capturedHeaders so location changes / token rotations take effect immediately
+    const deviceId = liveDeviceId || (baseHeaders && (baseHeaders['device_id'] || baseHeaders['deviceid'])) || generateUUID();
+    const xsrfToken = liveXsrfToken || (baseHeaders && baseHeaders['x-xsrf-token']) || '';
+    const csrfSecret = liveCsrfSecret || (baseHeaders && baseHeaders['x-csrf-secret']) || '';
+    const storeId = liveStoreId || capturedStoreId || envStores.primary;
+    const storeIds = storeChanged
+      ? envStores.storeIds
+      : ((baseHeaders && baseHeaders['store_ids']) || envStores.storeIds || storeId);
+    const sessionId = liveSessionId || (baseHeaders && (baseHeaders['session_id'] || baseHeaders['sessionid'])) || generateUUID();
+    const appVersion = (baseHeaders && (baseHeaders['app_version'] || baseHeaders['appversion'])) || APP_VERSION;
 
     // Exact Zepto BFF gateway signing algorithm:
     // Keys sorted alphabetically: body, deviceId, method, requestId, secret, url
@@ -213,7 +246,7 @@
       'sessionid': sessionId,
       'store_id': storeId,
       'storeid': storeId,
-      'store_ids': storeId,
+      'store_ids': storeIds,
       'request-signature': signature,
       'x-timezone': timezone,
       'request_id': reqId,
@@ -283,7 +316,7 @@
       const allowed = [
         'authorization', 'x-xsrf-token', 'x-csrf-secret',
         'session_id', 'sessionid', 'device_id', 'deviceid',
-        'store_id', 'storeid', 'app_version', 'appversion'
+        'store_id', 'storeid', 'store_ids', 'app_version', 'appversion'
       ];
       for (const k of allowed) {
         if (rawHeaders[k]) capturedHeaders[k] = rawHeaders[k];
@@ -522,12 +555,59 @@
   async function fetchAllCategoriesRaw() {
     const text = await fetchZeptoPage(`/pip/all-categories/${ALL_CATEGORIES_LAYOUT_ID}`);
     const tiles = extractJsonObjects(text, '{"deeplinkUrl"');
-    const categories = [];
-    for (const tile of tiles) {
-      const m = /Categories\?categoryId=([0-9a-f-]{36})&subCategoryId=([0-9a-f-]{36})/.exec(tile.deeplinkUrl || '');
-      if (m) categories.push({ name: tile.name, categoryId: m[1], subCategoryId: m[2] });
+    const byName = new Map();
+
+    function upsertCategory(entry) {
+      if (!entry || !entry.name) return;
+      const cleanName = String(entry.name).trim();
+      if (!cleanName || /\.(png|jpe?g|webp|svg|gif)$/i.test(cleanName)) return;
+      const key = cleanName.toLowerCase();
+      const existing = byName.get(key);
+      // Prefer direct cid+scid entries over PIP layout entries
+      if (!existing || (existing.isPipLayout && !entry.isPipLayout)) {
+        byName.set(key, { ...entry, name: cleanName });
+      }
     }
-    return { categories };
+
+    for (const tile of tiles) {
+      const dl = tile.deeplinkUrl || '';
+      const qm = /Categories\?categoryId=([0-9a-f-]{36})&subCategoryId=([0-9a-f-]{36})/i.exec(dl);
+      if (qm) {
+        upsertCategory({ name: tile.name, categoryId: qm[1], subCategoryId: qm[2] });
+        continue;
+      }
+      const cm = /\/cn\/[^?]*\/cid\/([0-9a-f-]{36})\/scid\/([0-9a-f-]{36})/i.exec(dl);
+      if (cm) {
+        upsertCategory({ name: tile.name, categoryId: cm[1], subCategoryId: cm[2] });
+        continue;
+      }
+      const lm = /LayoutEngine\?[^"]*layoutId=(\d+)/i.exec(dl);
+      if (lm) {
+        upsertCategory({
+          name: tile.name,
+          categoryId: `pip-${lm[1]}`,
+          subCategoryId: lm[1],
+          layoutId: lm[1],
+          isPipLayout: true
+        });
+      }
+    }
+
+    // Merge footer_categories (/cn/.../cid/.../scid/...) — upgrades Home Needs & adds Electricals & Accessories, etc.
+    let fp = 0;
+    while (true) {
+      const idx = text.indexOf('"footer_categories"', fp);
+      if (idx === -1) break;
+      const chunk = text.slice(idx, idx + 400);
+      const hm = /"href":"(\/cn\/[^"]*\/cid\/([0-9a-f-]{36})\/scid\/([0-9a-f-]{36}))"/i.exec(chunk);
+      const nm = /"data-testid":"([^"]+)-footer-link"/i.exec(chunk);
+      if (hm && nm) {
+        upsertCategory({ name: nm[1], categoryId: hm[2], subCategoryId: hm[3] });
+      }
+      fp = idx + 20;
+    }
+
+    return { categories: Array.from(byName.values()) };
   }
 
   async function getCategories(forceRefresh) {
@@ -546,11 +626,51 @@
       c.categoryId !== BLOCKBUSTER_CATEGORY.categoryId && 
       (c.name || '').toLowerCase() !== 'blockbuster deals'
     );
-    // Return Blockbuster Deals pinned at top, followed by standard categories
-    return [BLOCKBUSTER_CATEGORY, ...cleanList];
+    // Return Blockbuster Deals + Deals Hub (32927) pinned at top, followed by standard categories
+    return [BLOCKBUSTER_CATEGORY, DEALS_HUB_CATEGORY, ...cleanList];
   }
 
   async function getSubcategories(category, forceRefresh) {
+    if (category.isDealsHub || category.categoryId === DEALS_HUB_CATEGORY.categoryId) {
+      const key = SUBCATS_PREFIX + category.categoryId;
+      if (!forceRefresh) {
+        const cached = cacheGet(key);
+        if (cached && isFresh(cached.cachedAt, 60 * 60 * 1000)) return cached.tabs;
+      }
+      const text = await fetchZeptoPage(`/pip/deals/${DEALS_HUB_LAYOUT_ID}`);
+      const seenPath = new Set();
+      const tabs = [];
+      for (const tile of extractJsonObjects(text, '{"deeplinkUrl"')) {
+        const m = /\/uncl\/products\/([0-9a-f-]{36})/i.exec(tile.deeplinkUrl || '');
+        if (m && !seenPath.has(m[1])) {
+          seenPath.add(m[1]);
+          tabs.push({
+            title: tile.name || tile.title || `Deals Section ${tabs.length + 1}`,
+            categoryId: DEALS_HUB_CATEGORY.categoryId,
+            subCategoryId: m[1],
+            path: `/uncl/products/${m[1]}`,
+            isDealsHub: true
+          });
+        }
+      }
+      const re = /\/uncl\/products\/([0-9a-f-]{36})/gi;
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        if (!seenPath.has(m[1])) {
+          seenPath.add(m[1]);
+          tabs.push({
+            title: `Deals Collection ${tabs.length + 1}`,
+            categoryId: DEALS_HUB_CATEGORY.categoryId,
+            subCategoryId: m[1],
+            path: `/uncl/products/${m[1]}`,
+            isDealsHub: true
+          });
+        }
+      }
+      if (tabs.length > 0) cacheSet(key, { tabs, cachedAt: Date.now() });
+      return tabs;
+    }
+
     if (category.isSpecial || category.categoryId === BLOCKBUSTER_CATEGORY.categoryId) {
       const key = SUBCATS_PREFIX + category.categoryId;
       if (!forceRefresh) {
@@ -571,6 +691,64 @@
         console.warn('[zdeals] Live blockbuster fetch failed, using pre-seeded subcategories:', e);
       }
       return BLOCKBUSTER_SUBCATEGORIES;
+    }
+
+    if (category.isPipLayout && category.layoutId) {
+      const key = SUBCATS_PREFIX + category.categoryId;
+      if (!forceRefresh) {
+        const cached = cacheGet(key);
+        if (cached && isFresh(cached.cachedAt, CATEGORY_TTL_MS)) return cached.tabs;
+      }
+      const text = await fetchZeptoPage(`/pip/categories/${category.layoutId}`);
+      const activeTabs = extractJsonObjects(text, '{"activeIcon"')
+        .map(t => t.params ? { title: t.title, categoryId: t.params.category_id, subCategoryId: t.params.subcategory_id } : null)
+        .filter(Boolean);
+      if (activeTabs.length > 0) {
+        cacheSet(key, { tabs: activeTabs, cachedAt: Date.now() });
+        return activeTabs;
+      }
+
+      const seen = new Set();
+      const tabs = [];
+      function pushTab(t) {
+        if (!t || !t.title) return;
+        const cleanTitle = String(t.title).trim();
+        if (!cleanTitle || /\.(png|jpe?g|webp|svg|gif)$/i.test(cleanTitle)) return;
+        const dedupKey = cleanTitle.toLowerCase() + ':' + (t.subCategoryId || t.categoryId || t.layoutId || '');
+        if (seen.has(dedupKey)) return;
+        seen.add(dedupKey);
+        tabs.push({ ...t, title: cleanTitle });
+      }
+
+      // Parse CATEGORY tiles (e.g. Kitchen & Dining: Store & Organise, Drink & Carry, Serve & Dine)
+      for (const obj of extractJsonObjects(text, '{"action":{},"clickable":')) {
+        const name = obj && obj.name;
+        if (!name || typeof name !== 'string') continue;
+        const dl = obj.deeplinkUrl || '';
+        if (dl.includes('most-loved-brands/us-polo-assn')) continue;
+
+        const qm = /Categories\?categoryId=([0-9a-f-]{36})&subCategoryId=([0-9a-f-]{36})/i.exec(dl);
+        if (qm) {
+          pushTab({ title: name, categoryId: qm[1], subCategoryId: qm[2] });
+          continue;
+        }
+        const cm = /\/cn\/[^?]*\/cid\/([0-9a-f-]{36})\/scid\/([0-9a-f-]{36})/i.exec(dl);
+        if (cm) {
+          pushTab({ title: name, categoryId: cm[1], subCategoryId: cm[2] });
+          continue;
+        }
+        const lm = /LayoutEngine\?[^"]*layoutId=(\d+)/i.exec(dl);
+        if (lm && lm[1] !== String(category.layoutId)) {
+          pushTab({ title: name, categoryId: `pip-${lm[1]}`, subCategoryId: lm[1], layoutId: lm[1], isPipSubLayout: true });
+          continue;
+        }
+        if (obj.deeplinkType === 'CATEGORY' && /^[0-9a-f-]{36}$/i.test(obj.deeplink || '')) {
+          pushTab({ title: name, categoryId: obj.deeplink, subCategoryId: `cat-${obj.deeplink}`, isCategoryOnly: true });
+        }
+      }
+
+      if (tabs.length > 0) cacheSet(key, { tabs, cachedAt: Date.now() });
+      return tabs;
     }
 
     const key = SUBCATS_PREFIX + category.categoryId;
@@ -596,7 +774,12 @@
       method: 'POST', headers: reqHeaders, credentials: 'include', mode: 'cors',
       body: bodyStr
     });
-    if (!res.ok) throw new Error('BFF HTTP ' + res.status);
+    if (!res.ok) {
+      const err = new Error('BFF HTTP ' + res.status);
+      err.status = res.status;
+      err.retryAfter = res.headers.get('retry-after');
+      throw err;
+    }
     return res.json();
   }
 
@@ -610,8 +793,13 @@
       const prod = p.product || (p.productResponse && p.productResponse.product) || (p.item && p.item.product) || p;
       const variant = p.productVariant || (p.productResponse && p.productResponse.productVariant) || (p.item && p.item.productVariant) || p;
 
-      const mrp = (p.mrp || (variant && variant.mrp) || 0) / 100;
-      const price = (p.discountedSellingPrice || p.sellingPrice || (variant && variant.discountedSellingPrice) || (variant && variant.sellingPrice) || mrp || 0) / 100;
+      const rawMrp = (p && p.mrp) || (variant && variant.mrp) || (prod && prod.mrp) || 0;
+      const rawPrice = (p && (p.discountedSellingPrice || p.sellingPrice)) ||
+                       (variant && (variant.discountedSellingPrice || variant.sellingPrice)) ||
+                       (prod && (prod.discountedSellingPrice || prod.sellingPrice)) ||
+                       rawMrp;
+      const mrp = rawMrp / 100;
+      const price = rawPrice / 100;
 
       // Strict validation: Reject non-products, banner headlines, media items
       if (price <= 0 || mrp <= 0) return;
@@ -623,10 +811,10 @@
 
       const pvid = (variant && variant.id) || p.id || (prod && prod.id);
       if (pvid && seenPvid.has(pvid)) return;
-      if (pvid) seenPvid.add(pvid);
 
       const name = (prod && prod.name) || (p && p.name) || '';
       if (!name || !name.trim()) return;
+      if (pvid) seenPvid.add(pvid);
 
       // Accurate Out-of-Stock check
       const isOutOfStock = Boolean(
@@ -755,11 +943,33 @@
     return products;
   }
 
-  async function getDeals(category, subcategory, updateStatusFn, maxPages = MAX_PAGES_PER_SUBCAT) {
-    if (!capturedHeaders && !getCookie('store_id') && !getCookie('XSRF-TOKEN')) {
+  async function getDeals(category, subcategory, updateStatusFn, maxPages = MAX_PAGES_PER_SUBCAT, control = null) {
+    if (control && control.rateLimited) return [];
+
+    if (category.isDealsHub || subcategory.isDealsHub) {
+      updateStatusFn(`Extracting Deals Hub: ${subcategory.title}...`);
+      const text = await fetchZeptoPage(subcategory.path);
+      return extractProductsFromRscText(text, category, subcategory, true, null);
+    }
+
+    if (subcategory.isPipSubLayout && subcategory.layoutId) {
+      updateStatusFn(`Extracting: ${subcategory.title}...`);
+      const text = await fetchZeptoPage(`/pip/categories/${subcategory.layoutId}`);
+      const rscItems = extractProductsFromRscText(text, category, subcategory, true, null);
+      if (rscItems.length > 0) return rscItems;
+      return getSearchResults(subcategory.title, updateStatusFn, { maxPages: 1, control });
+    }
+
+    if (subcategory.isCategoryOnly) {
+      return getSearchResults(subcategory.title, updateStatusFn, { maxPages: 1, control });
+    }
+
+    const hasSession = Boolean(capturedHeaders || getCookie('store_id') || getCookie('storeId') || getCookie('XSRF-TOKEN') || getCookie('csrfSecret'));
+    if (!hasSession) {
       throw new Error('[zdeals] no session headers captured — cannot fetch deals');
     }
 
+    const effectiveMaxPages = category.isSpecial ? Math.min(maxPages, 3) : maxPages;
     const products = [];
     const seenKeys = new Set();
     let body = {
@@ -775,18 +985,34 @@
     };
 
     let page = 1;
-    while (page <= maxPages) {
+    while (page <= effectiveMaxPages) {
       updateStatusFn(`Extracting: ${subcategory.title} (Page ${page})`);
       if (page > 1) {
-        await new Promise(r => setTimeout(r, 500 + Math.random() * 700));
+        await new Promise(r => setTimeout(r, 900 + Math.random() * 600));
       }
 
       let data;
       try {
         data = await fetchBffPage(body);
       } catch (e) {
+        const msg = String(e.message || '');
+        const isRateLimit = e.status === 429 || msg.includes('429');
+        if (control) {
+          control.errorStatus = e.status || msg;
+          if (isRateLimit) {
+            control.rateLimited = true;
+            control.retryAfter = e.retryAfter || null;
+          } else {
+            control.consecutiveFailures = (control.consecutiveFailures || 0) + 1;
+          }
+        }
+        if (isRateLimit) {
+          updateStatusFn(`Rate limited (429) on ${subcategory.title}; keeping collected items.`);
+        }
         break;
       }
+
+      if (control) control.consecutiveFailures = 0;
 
       const widgets = (data.pageLayout && data.pageLayout.widgets) || [];
       const extracted = extractProductsFromWidgets(widgets, category, subcategory, true);
@@ -808,15 +1034,19 @@
     return products;
   }
 
-  async function getDealsForSelection(selections, updateStatusFn) {
+  async function getDealsForSelection(selections, updateStatusFn, control = { rateLimited: false, consecutiveFailures: 0 }) {
     const all = [];
     const seenKeys = new Set();
     for (let i = 0; i < selections.length; i++) {
+      if (control.rateLimited || control.consecutiveFailures >= 2) {
+        updateStatusFn(`Stopped early (${control.rateLimited ? '429' : 'network errors'}); keeping ${all.length} items.`);
+        break;
+      }
       if (i > 0) {
-        await new Promise(r => setTimeout(r, 600 + Math.random() * 800));
+        await new Promise(r => setTimeout(r, 900 + Math.random() * 600));
       }
       const { category, subcategory } = selections[i];
-      const products = await getDeals(category, subcategory, updateStatusFn);
+      const products = await getDeals(category, subcategory, updateStatusFn, MAX_PAGES_PER_SUBCAT, control);
       for (const p of products) {
         const key = p.id || p.url || (p.name + ':' + p.price);
         if (!seenKeys.has(key)) {
@@ -831,18 +1061,18 @@
   // ================== Search API Service ==================
   async function searchBff(query, pageNumber, options = {}) {
     const urlPath = '/user-search-service/api/v3/search';
-    const sessionId = (capturedHeaders && (capturedHeaders['session_id'] || capturedHeaders['sessionid'])) || getCookie('session_id') || generateUUID();
+    const sessionId = options.sessionId || getCookie('session_id') || (capturedHeaders && (capturedHeaders['session_id'] || capturedHeaders['sessionid'])) || generateUUID();
     const body = {
       query: query,
       pageNumber: pageNumber,
-      intentId: generateUUID(),
+      intentId: options.intentId || generateUUID(),
       mode: 'AUTOSUGGEST',
       userSessionId: sessionId
     };
 
     // Server-side Range / Price Filter (BFF User Search Service v3)
     if (options.maxPrice !== undefined && options.maxPrice !== null && !isNaN(options.maxPrice) && options.maxPrice > 0) {
-      body.filterId = generateUUID();
+      body.filterId = options.filterId || generateUUID();
       body.rangeFilters = {
         price: {
           min: options.minPrice !== undefined ? Number(options.minPrice) : 0,
@@ -864,89 +1094,116 @@
       mode: 'cors',
       body: bodyStr
     });
-    if (!res.ok) throw new Error('Search HTTP ' + res.status);
+    if (!res.ok) {
+      const err = new Error('Search HTTP ' + res.status);
+      err.status = res.status;
+      err.retryAfter = res.headers.get('retry-after');
+      throw err;
+    }
     return res.json();
+  }
+
+  function extractProductsFromRscText(text, category, subcategory, requireDiscount = false, maxPrice = null) {
+    // 1. Prefer structured layout/widget containers first so CROSS_SELL filtering in traverse() stays intact
+    const structuredWidgets = [];
+    for (const pl of extractKeyValues(text, 'pageLayout')) {
+      if (pl && Array.isArray(pl.widgets)) structuredWidgets.push(...pl.widgets);
+    }
+    for (const l of extractKeyValues(text, 'layout')) {
+      if (Array.isArray(l)) structuredWidgets.push(...l);
+      else if (l && Array.isArray(l.widgets)) structuredWidgets.push(...l.widgets);
+    }
+    if (structuredWidgets.length === 0) {
+      for (const wl of extractKeyValues(text, 'widgets')) {
+        if (Array.isArray(wl)) structuredWidgets.push(...wl);
+      }
+    }
+
+    if (structuredWidgets.length > 0) {
+      const parsed = extractProductsFromWidgets(structuredWidgets, category, subcategory, requireDiscount, maxPrice);
+      if (parsed.length > 0) return parsed;
+    }
+
+    // 2. Fallback only when no structured widgets yielded products
+    const fallbackWidgets = [];
+    const directResponses = extractKeyValues(text, 'productResponse');
+    if (directResponses.length > 0) {
+      fallbackWidgets.push({ data: { items: directResponses.map(pr => ({ productResponse: pr })) } });
+    } else {
+      const itemArrays = extractKeyValues(text, 'items');
+      for (const items of itemArrays) {
+        if (Array.isArray(items)) fallbackWidgets.push({ data: { items } });
+      }
+      if (fallbackWidgets.length === 0) {
+        const directVariants = extractKeyValues(text, 'productVariant');
+        if (directVariants.length > 0) {
+          fallbackWidgets.push({ data: { items: directVariants.map(pv => ({ productVariant: pv })) } });
+        }
+      }
+    }
+
+    return extractProductsFromWidgets(fallbackWidgets, category, subcategory, requireDiscount, maxPrice);
   }
 
   // RSC-based Search Fallback (Zero auth, same-origin, bypasses BFF signature verification)
   async function searchRsc(query) {
     const url = '/search?query=' + encodeURIComponent(query);
     const text = await fetchZeptoPage(url);
-    const category = { name: 'Search' };
-    const subcategory = { title: `"${query}"` };
-
-    let widgets = [];
-
-    // 1. Extract direct productResponse items (standard Next.js RSC search payload)
-    const directResponses = extractKeyValues(text, 'productResponse');
-    if (directResponses.length > 0) {
-      widgets.push({ data: { items: directResponses.map(pr => ({ productResponse: pr })) } });
-    }
-
-    // 2. Extract direct productVariant items
-    const directVariants = extractKeyValues(text, 'productVariant');
-    if (directVariants.length > 0) {
-      widgets.push({ data: { items: directVariants.map(pv => ({ productVariant: pv })) } });
-    }
-
-    // 3. Extract layout / widgets arrays
-    const widgetLists = extractKeyValues(text, 'widgets');
-    for (const wl of widgetLists) {
-      if (Array.isArray(wl)) widgets.push(...wl);
-    }
-
-    // 4. Extract pageLayout objects
-    const pageLayouts = extractKeyValues(text, 'pageLayout');
-    for (const pl of pageLayouts) {
-      if (pl && Array.isArray(pl.widgets)) widgets.push(...pl.widgets);
-    }
-
-    // 5. Extract layout arrays/objects
-    const layouts = extractKeyValues(text, 'layout');
-    for (const l of layouts) {
-      if (Array.isArray(l)) widgets.push(...l);
-      else if (l && Array.isArray(l.widgets)) widgets.push(...l.widgets);
-    }
-
-    // 6. Extract items array
-    const itemArrays = extractKeyValues(text, 'items');
-    for (const items of itemArrays) {
-      if (Array.isArray(items)) {
-        widgets.push({ data: { items: items } });
-      }
-    }
-
-    return extractProductsFromWidgets(widgets, category, subcategory, false);
+    return extractProductsFromRscText(text, { name: 'Search' }, { title: `"${query}"` }, false);
   }
 
   const MAX_SEARCH_PAGES = 4;
   async function getSearchResults(query, updateStatusFn, options = {}) {
+    const control = options.control || null;
+    if (control && control.rateLimited) return [];
+
     const products = [];
     const category = { name: 'Search' };
     const maxPrice = options.maxPrice ? Number(options.maxPrice) : null;
     const subcategory = { title: maxPrice ? `"${query}" (≤₹${maxPrice})` : `"${query}"` };
     let bffFailed = false;
     let bffSucceeded = false;
+    let hitRateLimit = false;
 
-    // Check if session headers are present for BFF search; if missing, fall back to RSC directly
-    const hasBffHeaders = Boolean(capturedHeaders || getCookie('XSRF-TOKEN') || getCookie('store_id') || findStoreId());
+    // Only attempt BFF search when real session signals exist (do not count FALLBACK_STORE_ID)
+    const hasBffHeaders = Boolean(
+      capturedHeaders || getCookie('XSRF-TOKEN') || getCookie('csrfSecret') || getCookie('store_id') || getCookie('storeId')
+    );
 
     // Respect maxPages option (default 2 when maxPrice is active, or MAX_SEARCH_PAGES otherwise)
     const maxPagesToFetch = options.maxPages || (maxPrice ? 2 : MAX_SEARCH_PAGES);
+
+    // Reuse consistent intentId, filterId, and sessionId across pages of the same query
+    let intentId = generateUUID();
+    let filterId = generateUUID();
+    const sessionId = getCookie('session_id') || (capturedHeaders && (capturedHeaders['session_id'] || capturedHeaders['sessionid'])) || generateUUID();
 
     if (hasBffHeaders) {
       for (let page = 0; page < maxPagesToFetch; page++) {
         updateStatusFn(`Searching: "${query}" (Page ${page + 1}${maxPrice ? ` ≤₹${maxPrice}` : ''})`);
         if (page > 0) {
-          await new Promise(r => setTimeout(r, 400 + Math.random() * 500));
+          await new Promise(r => setTimeout(r, 700 + Math.random() * 500));
         }
 
         let data;
         try {
-          data = await searchBff(query, page, { maxPrice });
+          data = await searchBff(query, page, { maxPrice, intentId, filterId, sessionId });
         } catch (e) {
           console.warn(`[zdeals] BFF search failed on page ${page}:`, e);
-          if (page === 0) {
+          const isRateLimit = e.status === 429 || String(e.message || '').includes('429');
+          if (control) {
+            control.errorStatus = e.status || String(e.message || 'fetch_error');
+            if (isRateLimit) {
+              control.rateLimited = true;
+              control.retryAfter = e.retryAfter || null;
+            } else {
+              control.consecutiveFailures = (control.consecutiveFailures || 0) + 1;
+            }
+          }
+          if (isRateLimit) {
+            hitRateLimit = true;
+            updateStatusFn(`Rate limited (429) on "${query}"; stopping.`);
+          } else if (page === 0) {
             bffFailed = true;
           }
           break;
@@ -954,6 +1211,11 @@
 
         if (!data) break;
         bffSucceeded = true;
+        if (control) control.consecutiveFailures = 0;
+
+        // Reuse server-returned IDs for subsequent pages when provided
+        if (data.intentId) intentId = data.intentId;
+        if (data.filterId) filterId = data.filterId;
 
         // Search returns array in data.layout directly!
         let widgets = [];
@@ -990,8 +1252,8 @@
       bffFailed = true;
     }
 
-    // Transparent RSC fallback only if BFF failed or wasn't reachable and returned no items
-    if (bffFailed || (!bffSucceeded && products.length === 0)) {
+    // Transparent RSC fallback only when BFF wasn't explicitly rate-limited (429) and returned no items
+    if (!hitRateLimit && (bffFailed || (!bffSucceeded && products.length === 0))) {
       updateStatusFn(`Searching via Next.js RSC: "${query}"...`);
       try {
         const rscProducts = await searchRsc(query);
@@ -1611,18 +1873,24 @@
     const headers = ['Product Name', 'Brand', 'Category', 'Subcategory', 'Pack Size', 'MRP (INR)', 'Selling Price (INR)', 'Discount (%)', 'Status', 'Product URL'];
     const csvRows = [headers.join(',')];
 
+    const csvSafe = (val) => {
+      let s = String(val || '');
+      if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+      return '"' + s.replace(/"/g, '""') + '"';
+    };
+
     visibleData.forEach(p => {
       const row = [
-        '"' + (p.name || '').replace(/"/g, '""') + '"',
-        '"' + (p.brand || '').replace(/"/g, '""') + '"',
-        '"' + (p.category || '').replace(/"/g, '""') + '"',
-        '"' + (p.subcategory || '').replace(/"/g, '""') + '"',
-        '"' + (p.packSize || '').replace(/"/g, '""') + '"',
+        csvSafe(p.name),
+        csvSafe(p.brand),
+        csvSafe(p.category),
+        csvSafe(p.subcategory),
+        csvSafe(p.packSize),
         p.mrp.toFixed(2),
         p.price.toFixed(2),
         p.discountPercent,
         p.isOutOfStock ? '"Out of Stock"' : '"In Stock"',
-        '"' + (p.url || '').replace(/"/g, '""') + '"'
+        csvSafe(p.url)
       ];
       csvRows.push(row.join(','));
     });
@@ -1636,6 +1904,7 @@
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
   });
 <\/script>
 </body>
@@ -1645,6 +1914,7 @@
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const blobUrl = URL.createObjectURL(blob);
     const win = window.open(blobUrl, '_blank');
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
     return Boolean(win);
   }
 
@@ -1686,7 +1956,21 @@
       #zdeals-panel #zdeals-blockbuster-btn:hover { background: #ffedd5; border-color: #fdba74; color: #9a3412; }
       #zdeals-panel #zdeals-blockbuster-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
-      #zdeals-body { overflow-y: auto; flex: 1; background: #ffffff; }
+      #zdeals-panel .zd-tabs { display: flex; background: #f8fafc; border-bottom: 1px solid #e2e8f0; padding: 0 14px; gap: 4px; }
+      #zdeals-panel .zd-tab-btn { flex: 1; padding: 9px 8px; background: none; border: none; border-bottom: 2px solid transparent; font-size: 12.5px; font-weight: 600; color: #64748b; cursor: pointer; transition: all 0.15s ease; }
+      #zdeals-panel .zd-tab-btn:hover { color: #0f172a; }
+      #zdeals-panel .zd-tab-btn.active { color: #5300f8; border-bottom-color: #5300f8; }
+
+      #zdeals-panel .zd-tab-pane { display: none; overflow-y: auto; flex: 1; background: #ffffff; }
+      #zdeals-panel .zd-tab-pane.active { display: block; }
+
+      #zdeals-keywords-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 12px 14px; }
+      #zdeals-panel .zd-kw-btn { width: 100%; padding: 9px 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 12.5px; font-weight: 600; color: #334155; cursor: pointer; text-align: left; transition: all 0.15s ease; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      #zdeals-panel .zd-kw-btn:hover:not(:disabled) { background: #ede9fe; border-color: #c4b5fd; color: #4c1d95; }
+      #zdeals-panel .zd-kw-btn.active { background: #5300f8; border-color: #5300f8; color: #ffffff; }
+      #zdeals-panel .zd-kw-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+      #zdeals-body { background: #ffffff; }
       #zdeals-panel .zd-cat { padding: 12px 18px; cursor: pointer; border-bottom: 1px solid #f1f5f9; display: flex; justify-content: space-between; align-items: center; font-weight: 500; color: #334155; transition: background 0.15s; }
       #zdeals-panel .zd-cat:hover { background: #f8fafc; }
       #zdeals-panel .zd-cat .zd-chevron { transition: transform 0.2s ease; color: #94a3b8; font-size: 11px; }
@@ -1753,7 +2037,8 @@
   }
 
   function refreshDisabledState(subListEl, category) {
-    const atLimit = selectionCountForCategory(category.categoryId) >= MAX_SELECTED_PER_CATEGORY;
+    const unlimited = Boolean(category && (category.isSpecial || category.isDealsHub));
+    const atLimit = !unlimited && selectionCountForCategory(category.categoryId) >= MAX_SELECTED_PER_CATEGORY;
     subListEl.querySelectorAll('.zd-subcat').forEach(row => {
       const cb = row.querySelector('input[type=checkbox]');
       if (!cb.checked) { row.classList.toggle('disabled', atLimit); cb.disabled = atLimit; }
@@ -1790,14 +2075,23 @@
           <span>⚡</span>
           <span>Quick Scan ≤₹51</span>
         </button>
-        <button id="zdeals-blockbuster-btn" title="Scan Zepto's curated Blockbuster Deals (Top Picks) in 1-click">
+        <button id="zdeals-blockbuster-btn" title="Scan Zepto's curated Blockbuster Top Picks (≤2 pages) in 1-click">
           <span>🔥</span>
-          <span>Blockbuster Picks</span>
+          <span>Blockbuster Top Picks</span>
         </button>
       </div>
-      <div id="zdeals-body"></div>
+      <div class="zd-tabs" role="tablist">
+        <button class="zd-tab-btn active" id="zdeals-tab-keywords" type="button" role="tab" aria-selected="true">Keywords</button>
+        <button class="zd-tab-btn" id="zdeals-tab-categories" type="button" role="tab" aria-selected="false">Categories</button>
+      </div>
+      <div class="zd-tab-pane active" id="zdeals-pane-keywords" role="tabpanel">
+        <div id="zdeals-keywords-grid"></div>
+      </div>
+      <div class="zd-tab-pane" id="zdeals-pane-categories" role="tabpanel">
+        <div id="zdeals-body"></div>
+      </div>
       <div id="zdeals-footer">
-        <button id="zdeals-fetch-btn" disabled>Select subcategories</button>
+        <button id="zdeals-fetch-btn" disabled>Select a keyword or subcategory</button>
       </div>
     `;
     document.body.appendChild(panel);
@@ -1808,6 +2102,80 @@
     const quickScanBtn = document.getElementById('zdeals-quick-scan-btn');
     const blockbusterBtn = document.getElementById('zdeals-blockbuster-btn');
     const fetchBtn = document.getElementById('zdeals-fetch-btn');
+    const tabKeywordsBtn = document.getElementById('zdeals-tab-keywords');
+    const tabCategoriesBtn = document.getElementById('zdeals-tab-categories');
+    const paneKeywords = document.getElementById('zdeals-pane-keywords');
+    const paneCategories = document.getElementById('zdeals-pane-categories');
+    const keywordsGrid = document.getElementById('zdeals-keywords-grid');
+
+    const KEYWORD_BUTTONS = [
+      'Atta',
+      'Rice',
+      'Oil',
+      'Ghee',
+      'Dal',
+      'Masala',
+      'Packaged Foods',
+      'Tea',
+      'Coffee',
+      'Biscuits',
+      'Dairy',
+      'Sweets',
+      'Snacks',
+      'Skincare',
+      'Cleaning'
+    ];
+
+    function setControlsDisabled(disabled) {
+      searchBtn.disabled = disabled;
+      searchInput.disabled = disabled;
+      if (quickScanBtn) quickScanBtn.disabled = disabled;
+      if (blockbusterBtn) blockbusterBtn.disabled = disabled;
+      keywordsGrid.querySelectorAll('.zd-kw-btn').forEach(b => { b.disabled = disabled; });
+    }
+
+    async function ensureCategoriesLoaded() {
+      const bodyEl = document.getElementById('zdeals-body');
+      if (!bodyEl || bodyEl.dataset.loaded) return;
+      bodyEl.innerHTML = '<div class="zd-loading">Warming up session...</div>';
+      await ensureSessionAtStart(msg => {
+        const b = document.getElementById('zdeals-body');
+        if (b) b.innerHTML = `<div class="zd-loading">${escapeHtml(msg)}</div>`;
+      });
+      const ok = await loadCategoryList(false);
+      if (ok) bodyEl.dataset.loaded = '1';
+    }
+
+    async function switchTab(tabName) {
+      const isKw = tabName === 'keywords';
+      tabKeywordsBtn.classList.toggle('active', isKw);
+      tabKeywordsBtn.setAttribute('aria-selected', String(isKw));
+      tabCategoriesBtn.classList.toggle('active', !isKw);
+      tabCategoriesBtn.setAttribute('aria-selected', String(!isKw));
+      paneKeywords.classList.toggle('active', isKw);
+      paneCategories.classList.toggle('active', !isKw);
+      if (!isKw) {
+        await ensureCategoriesLoaded();
+      }
+    }
+
+    tabKeywordsBtn.addEventListener('click', (e) => { e.stopPropagation(); switchTab('keywords'); });
+    tabCategoriesBtn.addEventListener('click', (e) => { e.stopPropagation(); switchTab('categories'); });
+
+    KEYWORD_BUTTONS.forEach(kw => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'zd-kw-btn';
+      btn.textContent = kw;
+      btn.title = `Fetch deals for "${kw}" via API`;
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        searchInput.value = kw;
+        searchClear.style.display = 'block';
+        triggerSearch(kw, btn);
+      });
+      keywordsGrid.appendChild(btn);
+    });
 
     const QUICK_SCAN_CATEGORIES = [
       'Grocery',
@@ -1835,8 +2203,8 @@
       resetFetchButton();
     });
 
-    async function triggerSearch() {
-      const q = (searchInput.value || '').trim();
+    async function triggerSearch(overrideQuery, activeKwBtn) {
+      const q = (typeof overrideQuery === 'string' ? overrideQuery : (searchInput.value || '')).trim();
       if (!q) return;
 
       // Deselect any category selections
@@ -1847,10 +2215,9 @@
         if (cb) { cb.checked = false; cb.disabled = false; }
       });
 
-      searchBtn.disabled = true;
-      if (quickScanBtn) quickScanBtn.disabled = true;
-      if (blockbusterBtn) blockbusterBtn.disabled = true;
-      searchInput.disabled = true;
+      keywordsGrid.querySelectorAll('.zd-kw-btn').forEach(b => b.classList.remove('active'));
+      if (activeKwBtn) activeKwBtn.classList.add('active');
+      setControlsDisabled(true);
       fetchBtn.disabled = true;
 
       const updateStatus = (msg) => { fetchBtn.textContent = msg; };
@@ -1878,10 +2245,8 @@
         fetchBtn.textContent = 'Search failed. Please retry.';
         setTimeout(resetFetchButton, 2500);
       } finally {
-        searchBtn.disabled = false;
-        if (quickScanBtn) quickScanBtn.disabled = false;
-        if (blockbusterBtn) blockbusterBtn.disabled = false;
-        searchInput.disabled = false;
+        if (activeKwBtn) activeKwBtn.classList.remove('active');
+        setControlsDisabled(false);
       }
     }
 
@@ -1896,10 +2261,7 @@
         if (cb) { cb.checked = false; cb.disabled = false; }
       });
 
-      if (quickScanBtn) quickScanBtn.disabled = true;
-      if (blockbusterBtn) blockbusterBtn.disabled = true;
-      searchBtn.disabled = true;
-      searchInput.disabled = true;
+      setControlsDisabled(true);
       fetchBtn.disabled = true;
 
       const updateStatus = (msg) => { fetchBtn.textContent = msg; };
@@ -1911,14 +2273,20 @@
 
         const allResults = [];
         const seenKeys = new Set();
+        const control = { rateLimited: false, consecutiveFailures: 0, errorStatus: null };
+        let stoppedEarly = false;
 
         for (let i = 0; i < targetQueries.length; i++) {
+          if (control.rateLimited || control.consecutiveFailures >= 2) {
+            stoppedEarly = true;
+            break;
+          }
           const kw = targetQueries[i];
           updateStatus(`Quick Scan (${i + 1}/${targetQueries.length}): "${kw}" ≤₹${maxPrice}...`);
           if (i > 0) {
-            await new Promise(r => setTimeout(r, 650 + Math.random() * 350));
+            await new Promise(r => setTimeout(r, 1200 + Math.random() * 600));
           }
-          const res = await getSearchResults(kw, () => {}, { maxPrice, maxPages: 2 });
+          const res = await getSearchResults(kw, () => {}, { maxPrice, maxPages: 2, control });
           for (const item of res) {
             const key = item.id || item.url || (item.name + ':' + item.price);
             if (!seenKeys.has(key)) {
@@ -1929,12 +2297,14 @@
         }
 
         fetchedProductsData = allResults.sort((a, b) => b.discountPercent - a.discountPercent);
-        currentSearchQuery = `Quick Deals ≤₹${maxPrice}`;
+        currentSearchQuery = `Quick Deals (≤₹${maxPrice})`;
         flatSelectionsData = [];
 
         fetchBtn.dataset.state = 'ready';
-        fetchBtn.dataset.mode = 'search';
-        fetchBtn.textContent = `View Results (${fetchedProductsData.length} items ≤₹${maxPrice})`;
+        fetchBtn.dataset.mode = 'quickscan';
+        fetchBtn.textContent = stoppedEarly
+          ? `Stopped (${control.rateLimited ? '429' : 'limit'}) — View ${fetchedProductsData.length} items ≤₹${maxPrice}`
+          : `View Results (${fetchedProductsData.length} items ≤₹${maxPrice})`;
         fetchBtn.disabled = false;
 
         const opened = openResultsTab(`Quick Deals (≤₹${maxPrice})`, fetchedProductsData);
@@ -1946,10 +2316,7 @@
         fetchBtn.textContent = 'Quick Scan failed. Retry.';
         setTimeout(resetFetchButton, 2500);
       } finally {
-        if (quickScanBtn) quickScanBtn.disabled = false;
-        if (blockbusterBtn) blockbusterBtn.disabled = false;
-        searchBtn.disabled = false;
-        searchInput.disabled = false;
+        setControlsDisabled(false);
       }
     }
 
@@ -1972,10 +2339,7 @@
         if (cb) { cb.checked = false; cb.disabled = false; }
       });
 
-      if (blockbusterBtn) blockbusterBtn.disabled = true;
-      if (quickScanBtn) quickScanBtn.disabled = true;
-      searchBtn.disabled = true;
-      searchInput.disabled = true;
+      setControlsDisabled(true);
       fetchBtn.disabled = true;
 
       const updateStatus = (msg) => { fetchBtn.textContent = msg; };
@@ -1985,14 +2349,14 @@
           await ensureSessionAtStart(updateStatus);
         }
 
-        updateStatus('Extracting Blockbuster Top Picks (Page 1)...');
+        updateStatus('Extracting Blockbuster Top Picks...');
         const topPicksSubcat = {
           title: 'Top Picks',
           categoryId: BLOCKBUSTER_CATEGORY.categoryId,
           subCategoryId: BLOCKBUSTER_CATEGORY.subCategoryId
         };
-
-        const subDeals = await getDeals(BLOCKBUSTER_CATEGORY, topPicksSubcat, updateStatus, 2);
+        const control = { rateLimited: false, consecutiveFailures: 0, errorStatus: null };
+        const subDeals = await getDeals(BLOCKBUSTER_CATEGORY, topPicksSubcat, updateStatus, 2, control);
 
         // Sort by discount percent descending (highest deals at the very top)
         subDeals.sort((a, b) => b.discountPercent - a.discountPercent);
@@ -2003,7 +2367,9 @@
 
         fetchBtn.dataset.state = 'ready';
         fetchBtn.dataset.mode = 'blockbuster';
-        fetchBtn.textContent = `View Blockbuster Deals (${subDeals.length} items)`;
+        fetchBtn.textContent = control.rateLimited
+          ? `Rate limited (429) — View ${subDeals.length} items`
+          : `View Blockbuster Top Picks (${subDeals.length} items)`;
         fetchBtn.disabled = false;
 
         const opened = openResultsTab('🔥 Blockbuster Deals — Top Picks', subDeals);
@@ -2015,10 +2381,7 @@
         fetchBtn.textContent = 'Blockbuster scan failed. Retry.';
         setTimeout(resetFetchButton, 2500);
       } finally {
-        if (blockbusterBtn) blockbusterBtn.disabled = false;
-        if (quickScanBtn) quickScanBtn.disabled = false;
-        searchBtn.disabled = false;
-        searchInput.disabled = false;
+        setControlsDisabled(false);
       }
     }
 
@@ -2043,14 +2406,8 @@
 
     fab.addEventListener('click', async () => {
       panel.classList.toggle('open');
-      if (panel.classList.contains('open') && !document.getElementById('zdeals-body').dataset.loaded) {
-        document.getElementById('zdeals-body').innerHTML = '<div class="zd-loading">Warming up session...</div>';
-        await ensureSessionAtStart(msg => {
-            const b = document.getElementById('zdeals-body');
-            if (b) b.innerHTML = `<div class="zd-loading">${msg}</div>`;
-        });
-        await loadCategoryList(false);
-        document.getElementById('zdeals-body').dataset.loaded = '1';
+      if (panel.classList.contains('open')) {
+        await ensureCategoriesLoaded();
       }
     });
 
@@ -2061,14 +2418,17 @@
       searchClear.style.display = 'none';
       currentSearchQuery = '';
       resetFetchButton();
-      await loadCategoryList(true);
+      const ok = await loadCategoryList(true);
+      if (ok) document.getElementById('zdeals-body').dataset.loaded = '1';
     });
 
     fetchBtn.addEventListener('click', async () => {
       
       // STEP 2: Data is ready, open tab synchronously without popup blocker interference
       if (fetchBtn.dataset.state === 'ready') {
-        if (fetchBtn.dataset.mode === 'search') {
+        if (fetchBtn.dataset.mode === 'quickscan') {
+          openResultsTab(currentSearchQuery || 'Quick Deals', fetchedProductsData);
+        } else if (fetchBtn.dataset.mode === 'search') {
           openResultsTab(`Search: "${currentSearchQuery}"`, fetchedProductsData);
         } else if (fetchBtn.dataset.mode === 'blockbuster') {
           openResultsTab('🔥 Blockbuster Deals — Top Picks', fetchedProductsData);
@@ -2154,7 +2514,8 @@
               const subRow = document.createElement('label'); subRow.className = 'zd-subcat';
               const checkbox = document.createElement('input'); checkbox.type = 'checkbox';
               checkbox.addEventListener('change', () => {
-                if (checkbox.checked && selectionCountForCategory(cat.categoryId) >= MAX_SELECTED_PER_CATEGORY) { 
+                const unlimited = Boolean(cat.isSpecial || cat.isDealsHub);
+                if (!unlimited && checkbox.checked && selectionCountForCategory(cat.categoryId) >= MAX_SELECTED_PER_CATEGORY) { 
                   checkbox.checked = false; 
                   return; 
                 }
@@ -2174,7 +2535,11 @@
         });
         body.appendChild(row);
       });
-    } catch (err) { body.innerHTML = '<div class="zd-loading">Failed to load categories</div>'; }
+      return true;
+    } catch (err) {
+      body.innerHTML = '<div class="zd-loading">Failed to load categories</div>';
+      return false;
+    }
   }
 
   // ================== Boot ==================

@@ -10,6 +10,7 @@ Thumbs.db
 !bookmarklet.txt
 deals_state.json
 latest_deals.json
+store_cache.json
 zepto_scan.log
 chrome_profile/
 __pycache__/

@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 """
-⚡ Zepto Quick Scan Deal Tracker & Telegram Alert Bot
----------------------------------------------------
-- Runs headless Google Chrome via Playwright with a persistent profile.
-- Intercepts authentic AWS WAF tokens and session parameters.
-- Scans all 11 Quick Scan categories for items <= MAX_PRICE (default: Rs.100).
-- Fetches <= 2 pages per category with raw item tracking to prevent early termination.
-- Deduplicates deals using `deals_state.json` with hourly mute, daily refresh & 15-day mute rules.
+⚡ Zepto Blockbuster Top Picks Tracker & Telegram Alert Bot
+----------------------------------------------------------
+- Runs headless Google Chrome via Playwright with a persistent profile (`chrome_profile/`).
+- Matches the installed Chrome major version (no stale UA / no HeadlessChrome leak).
+- Caches serviceable store IDs (`store_cache.json`, 12h TTL) so normal runs make
+  ONLY 1 API call: POST /lms/api/v2/get_page for Blockbuster Top Picks (page 1).
+- Logs real HTTP statuses / Retry-After / CORS failure reasons via Playwright listeners.
+- Deduplicates deals using atomic `deals_state.json` updates (daily refresh, price-drop
+  alerts, silent price-increase updates, 15-day mute, per-chunk Telegram commit).
 - Sends cleanly formatted deal alerts to Telegram Bot without images.
-- Safe logging to zepto_scan.log and stdout (safe for pythonw.exe).
 """
 
 import os
 import sys
+import html
 import json
 import time
 import asyncio
 import argparse
+import traceback
 from pathlib import Path
 from datetime import datetime
 
@@ -27,13 +30,16 @@ from playwright.async_api import async_playwright
 
 BASE_DIR = Path(__file__).resolve().parent
 LOG_FILE = BASE_DIR / 'zepto_scan.log'
+STATE_FILE = BASE_DIR / 'deals_state.json'
+LATEST_RESULTS_FILE = BASE_DIR / 'latest_deals.json'
+STORE_CACHE_FILE = BASE_DIR / 'store_cache.json'
 
-# Reconfigure stdout for UTF-8 on Windows if running in a console
 if sys.stdout is not None:
     try:
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     except Exception:
         pass
+
 
 def log(msg: str):
     """Safe logger that writes timestamps to zepto_scan.log and prints to stdout if available."""
@@ -53,7 +59,7 @@ def log(msg: str):
 
 
 def load_dotenv():
-    """Load key-value pairs from .env, overwriting environment variables so .env takes precedence."""
+    """Load key-value pairs from .env; non-empty values take precedence over existing env vars."""
     env_file = BASE_DIR / '.env'
     if env_file.exists():
         with open(env_file, 'r', encoding='utf-8') as f:
@@ -63,19 +69,24 @@ def load_dotenv():
                     key, val = line.split('=', 1)
                     key = key.strip()
                     val = val.strip().strip("'").strip('"')
-                    os.environ[key] = val  # Overwrite so .env values take precedence
+                    if val or key not in os.environ:
+                        os.environ[key] = val
+
 
 load_dotenv()
 
 # Scan parameters
-MAX_PRICE = float(os.getenv('MAX_PRICE', 100))
-PAGES_PER_CATEGORY = int(os.getenv('PAGES_PER_CATEGORY', 2))  # <= 2 pages per category
+BOT_PAUSED = os.getenv('BOT_PAUSED', 'false').strip().lower() in ('1', 'true', 'yes', 'on')
+PAGES_PER_BLOCKBUSTER = max(1, int(os.getenv('PAGES_PER_BLOCKBUSTER', 1)))
 MIN_DISCOUNT_PERCENT = int(os.getenv('MIN_DISCOUNT_PERCENT', 50))
 STORE_LINK_TEXT = os.getenv('STORE_LINK_TEXT', 'Buy on Zepto ⚡️').strip()
+STORE_CACHE_TTL_SECONDS = int(os.getenv('STORE_CACHE_TTL_SECONDS', 12 * 3600))
 
-# Coordinates (Defaults to Central Bengaluru fallback if unset)
+# Delivery coordinates (defaults to Central Bengaluru fallback if unset)
 USER_LATITUDE = float(os.getenv('USER_LATITUDE', 12.9716))
 USER_LONGITUDE = float(os.getenv('USER_LONGITUDE', 77.5946))
+# Default true so store_ids matches Zepto web (PRIMARY_STORE,SECONDARY_STORE)
+INCLUDE_SECONDARY_STORES = os.getenv('INCLUDE_SECONDARY_STORES', 'true').strip().lower() in ('1', 'true', 'yes', 'on')
 
 # Telegram Bot Credentials with fallbacks
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
@@ -86,45 +97,101 @@ TELEGRAM_CHAT_ID = (
     ''
 ).strip()
 
-# Quick Scan categories (matching zepto-deals-bookmarklet.js)
-QUICK_SCAN_CATEGORIES = [
-    'Grocery',
-    'Dairy',
-    'Masala',
-    'Sauces',
-    'Packaged Goods',
-    'Cleaning',
-    'Household',
-    'Oral Care',
-    'Skincare',
-    'Haircare',
-    'Body Care'
-]
+APP_VERSION = '18.3.11'
+FALLBACK_STORE_ID = 'c48dd700-4314-4cc1-bffa-e1344e0298dc'
+BLOCKBUSTER_CATEGORY_ID = '19c50c75-5341-4617-8519-686ecb46bba6'
+BLOCKBUSTER_TOP_PICKS_SCID = 'f09d83f6-d14b-4402-a12a-a01c7c8738d0'
 
-STATE_FILE = BASE_DIR / 'deals_state.json'
-LATEST_RESULTS_FILE = BASE_DIR / 'latest_deals.json'
+COMPATIBLE_COMPONENTS = (
+    'EXTERNAL_COUPONS,BUNDLE,MULTI_SELLER_ENABLED,ROLLUPS,SCHEDULED_DELIVERY,'
+    'HOMEPAGE_V2,NEW_ETA_BANNER,VERTICAL_FEED_PRODUCT_GRID,AUTOSUGGESTION_PAGE_ENABLED,'
+    'AUTOSUGGESTION_PIP,AUTOSUGGESTION_AD_PIP,BOTTOM_NAV_FULL_ICON,COUPON_WIDGET_CART_REVAMP,'
+    'DELIVERY_UPSELLING_WIDGET,MARKETPLACE_CATEGORY_GRID,NO_PLATFORM_CHECK_ENABLED_V2,'
+    'SUPER_SAVER:1,SUPERSTORE_V1,PROMO_CASH:0,24X7_ENABLED_V1,TABBED_CAROUSEL_V2,HP_V4_FEED,'
+    'WIDGET_BASED_ETA,PC_REVAMP_1,NO_COST_EMI_V1,PRE_SEARCH,ITEMISATION_ENABLED,ZEPTO_PASS:5,'
+    'BACHAT_FOR_ALL,SAMPLING_UPSELL_CAMPAIGN,DISCOUNTED_ADDONS_ENABLED,UPSELL_COUPON_SS:0,'
+    'ENABLE_FLOATING_CART_BUTTON,FASHION_REVAMP,WIDGET_RESTRUCTURE,MULTITAB_V2,'
+    'NEW_ROLLUPS_ENABLED,RERANKING_QCL_RELATED_PRODUCTS,PLP_ON_SEARCH,PAAN_BANNER_WIDGETIZED,'
+    'ROLLUPS_UOM,DYNAMIC_FILTERS,PHARMA_ENABLED,AUTOSUGGESTION_RECIPE_PIP,SEARCH_FILTERS_V1,'
+    'QUERY_DESCRIPTION_WIDGET,MEDS_WITH_SIMILAR_SALT_WIDGET,SEARCH_RELOOK,FILTER_ATTRIBUTES,'
+    'LMS_BROWSE,SEARCH_PRODUCT_GRID_V2,L3_UNDERSTANDING_LAYOUT,NEW_BILL_INFO,'
+    'RE_PROMISE_ETA_ORDER_SCREEN_ENABLED,MANUALLY_APPLIED_DELIVERY_FEE_RECEIVABLE,'
+    'MARKETPLACE_REPLACEMENT,CART_REDESIGN_ENABLED,SHIPMENT_WIDGETIZATION_ENABLED,'
+    'GIFT_CARD,SCLP_ADD_MONEY,GIFTING_ENABLED,OFSE,SWAP_AND_SAVE_ON_CART,PRICING_CAMPAIGN_ID,'
+    'TABBED_CAROUSEL_V3,CART_LMS:2,SIZE_EXCHANGE_ENABLED,SAMPLING_V3,HYBRID_CAMPAIGN,'
+)
 
 
-# ==================== STATE MANAGEMENT ====================
+# ==================== ATOMIC JSON & STATE MANAGEMENT ====================
 
-def load_state() -> dict:
-    if STATE_FILE.exists():
+def atomic_write_json(path: Path, data):
+    """Write JSON atomically via temp file + os.replace so crashes never corrupt state."""
+    tmp_path = path.with_suffix(path.suffix + '.tmp')
+    try:
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, path)
+    except Exception as e:
+        log(f"[!] Warning saving {path.name}: {e}")
         try:
-            with open(STATE_FILE, 'r', encoding='utf-8') as f:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def load_json(path: Path, default):
+    if path.exists():
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
                 return json.load(f)
         except Exception as e:
-            log(f"[!] Warning reading {STATE_FILE.name}: {e}")
-    return {}
+            log(f"[!] Warning reading {path.name}: {e}")
+    return default
+
+
+def load_state() -> dict:
+    data = load_json(STATE_FILE, {})
+    return data if isinstance(data, dict) else {}
+
 
 def save_state(state: dict):
+    atomic_write_json(STATE_FILE, state)
+
+
+def load_cached_store() -> dict:
+    """Return cached store metadata if it matches configured coords/flag and is within TTL."""
+    cache = load_json(STORE_CACHE_FILE, {})
+    if not isinstance(cache, dict):
+        return {}
     try:
-        with open(STATE_FILE, 'w', encoding='utf-8') as f:
-            json.dump(state, f, indent=2, ensure_ascii=False)
-    except Exception as e:
-        log(f"[!] Warning saving {STATE_FILE.name}: {e}")
+        same_lat = abs(float(cache.get('latitude', 0)) - USER_LATITUDE) < 1e-4
+        same_lon = abs(float(cache.get('longitude', 0)) - USER_LONGITUDE) < 1e-4
+        same_sec = bool(cache.get('include_secondary', True)) == INCLUDE_SECONDARY_STORES
+        age = time.time() - float(cache.get('updated_at', 0))
+        if same_lat and same_lon and same_sec and age < STORE_CACHE_TTL_SECONDS and cache.get('store_id'):
+            return cache
+    except Exception:
+        pass
+    return {}
+
+
+def save_cached_store(store_id: str, store_ids: str):
+    atomic_write_json(STORE_CACHE_FILE, {
+        'latitude': USER_LATITUDE,
+        'longitude': USER_LONGITUDE,
+        'include_secondary': INCLUDE_SECONDARY_STORES,
+        'store_id': store_id,
+        'store_ids': store_ids,
+        'updated_at': time.time(),
+    })
 
 
 # ==================== TELEGRAM NOTIFIER ====================
+
+def escape_html(text: str, quote: bool = False) -> str:
+    return html.escape(str(text), quote=quote)
+
 
 def send_telegram_message(text: str) -> bool:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -141,7 +208,7 @@ def send_telegram_message(text: str) -> bool:
         if resp.status_code == 200:
             return True
         elif resp.status_code == 401:
-            log(f"[!] Telegram API error 401 Unauthorized: Your TELEGRAM_BOT_TOKEN in .env is invalid or expired. Check @BotFather.")
+            log("[!] Telegram API error 401 Unauthorized: TELEGRAM_BOT_TOKEN in .env is invalid or expired.")
             return False
         else:
             log(f"[!] Telegram API error {resp.status_code}: {resp.text}")
@@ -150,85 +217,118 @@ def send_telegram_message(text: str) -> bool:
         log(f"[!] Telegram send failed: {e}")
         return False
 
-def escape_html(text: str) -> str:
-    return str(text).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
 
-def notify_deals(deals: list, is_test: bool = False) -> bool:
-    """Send deals to Telegram without images in the exact requested format. Returns True if all sends succeed."""
+def notify_deals(deals: list, item_ids: list) -> set:
+    """
+    Send deals to Telegram without images, packed into <=3800 char messages.
+    Returns the set of item_ids whose Telegram message chunk succeeded, so partial
+    failures never re-send already-delivered alerts.
+    """
     if not deals:
         log("[i] No new deals to notify.")
-        return True
+        return set()
 
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         log("\n[!] Telegram credentials not configured in .env!")
-        log("    Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (or USER_ID) to your .env to receive notifications.")
-        log(f"    {len(deals)} deals were saved to latest_deals.json instead.\n")
-        return False
+        log("    Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID to your .env to receive notifications.")
+        log(f"    {len(deals)} deals were saved to {LATEST_RESULTS_FILE.name} instead.\n")
+        return set()
 
     log(f"[>] Sending {len(deals)} deals to Telegram...")
+    safe_link_text = escape_html(STORE_LINK_TEXT)
 
-    # Format each deal block without images, exactly as requested:
-    # 🛍️ {name}
-    # 💰 ₹{price} (MRP: ₹{mrp}) || {discount}% OFF
-    # 🔗 <a href="{url}">{STORE_LINK_TEXT}</a>
-
-    blocks = []
-    for item in deals:
+    entries = []
+    for item, item_id in zip(deals, item_ids):
         name = escape_html(item.get('name', 'Unknown Product'))
         price = item.get('price', 0)
         mrp = item.get('mrp', 0)
         discount = item.get('discount', 0)
-        url = item.get('url', '')
-
-        price_str = f"₹{price:.0f}"
-        mrp_str = f"₹{mrp:.0f}"
-        discount_str = f"{int(discount)}% OFF"
+        url = str(item.get('url', '') or '')
 
         block_lines = [
             f"🛍️ {name}",
-            f"💰 {price_str} (MRP: {mrp_str}) || {discount_str}"
+            f"💰 ₹{price:.0f} (MRP: ₹{mrp:.0f}) || {int(discount)}% OFF"
         ]
-        if url:
-            block_lines.append(f'🔗 <a href="{url}">{STORE_LINK_TEXT}</a>')
-        blocks.append("\n".join(block_lines))
+        if url.startswith(('http://', 'https://')):
+            block_lines.append(f'🔗 <a href="{escape_html(url, quote=True)}">{safe_link_text}</a>')
+        entries.append((item_id, "\n".join(block_lines)))
 
-    # Pack multiple items into the same message up to Telegram's 4096 character limit
     MAX_MSG_CHARS = 3800
-    messages = []
+    chunks = []
     current_msg = ""
+    current_ids = []
 
-    for block in blocks:
+    for item_id, block in entries:
         candidate = (current_msg + "\n\n" + block).strip() if current_msg else block
         if len(candidate) <= MAX_MSG_CHARS:
             current_msg = candidate
+            current_ids.append(item_id)
         else:
             if current_msg:
-                messages.append(current_msg)
+                chunks.append((current_msg, current_ids))
             current_msg = block
+            current_ids = [item_id]
 
     if current_msg:
-        messages.append(current_msg)
+        chunks.append((current_msg, current_ids))
 
-    total_msgs = len(messages)
-    all_succeeded = True
-    for idx, msg_text in enumerate(messages, start=1):
-        success = send_telegram_message(msg_text)
-        if success:
+    delivered_ids = set()
+    total_msgs = len(chunks)
+    for idx, (msg_text, chunk_ids) in enumerate(chunks, start=1):
+        if send_telegram_message(msg_text):
             log(f"  ✔ Sent Telegram message {idx}/{total_msgs}")
+            delivered_ids.update(chunk_ids)
         else:
             log(f"  ✖ Failed to send Telegram message {idx}/{total_msgs}")
-            all_succeeded = False
-        time.sleep(1.0)
+        if idx < total_msgs:
+            time.sleep(1.0)
 
-    return all_succeeded
+    return delivered_ids
 
 
-# ==================== BROWSER DEAL SCANNER ====================
+# ==================== BROWSER HELPERS & JS SCRIPTS ====================
 
-JS_SCANNER_SCRIPT = r"""
-async (args) => {
-  const { query, maxPages, maxPrice } = args;
+def cleanup_stale_chrome_profile(profile_dir: Path):
+    """Clean up stale Chrome lock files and orphaned headless chrome.exe processes for this profile."""
+    if not profile_dir.exists():
+        return
 
+    try:
+        if sys.platform == 'win32':
+            import subprocess
+            tl = subprocess.run(
+                ['tasklist', '/fi', 'imagename eq chrome.exe', '/fo', 'csv', '/nh'],
+                capture_output=True, text=True, timeout=10
+            )
+            if 'chrome.exe' in tl.stdout.lower():
+                norm_path = str(profile_dir).replace('/', '\\').lower()
+                ps_cmd = (
+                    f"Get-CimInstance Win32_Process -Filter \"Name = 'chrome.exe'\" | "
+                    f"Where-Object {{ $_.CommandLine -like '*{norm_path}*' }} | "
+                    f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+                )
+                subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd],
+                               capture_output=True, timeout=20)
+    except Exception as e:
+        log(f"[!] Warning checking orphaned chrome processes: {e}")
+
+    for fname in ('SingletonLock', 'SingletonCookie', 'SingletonSocket', 'lockfile'):
+        lock_path = profile_dir / fname
+        if lock_path.exists():
+            for retry in range(3):
+                try:
+                    if lock_path.is_file() or lock_path.is_symlink():
+                        lock_path.unlink(missing_ok=True)
+                    log(f"  [i] Removed stale lock file: {fname}")
+                    break
+                except Exception as e:
+                    if retry < 2:
+                        time.sleep(0.8)
+                    else:
+                        log(f"  [!] Warning removing {fname}: {e}")
+
+
+JS_COMMON_HELPERS = r"""
   function getCookie(name) {
     try {
       const prefix = name + "=";
@@ -237,8 +337,51 @@ async (args) => {
         let c = ca[i].trim();
         if (c.indexOf(prefix) === 0) return decodeURIComponent(c.substring(prefix.length));
       }
-      return '';
-    } catch (e) { return ''; }
+    } catch (e) {}
+    return '';
+  }
+
+  function findCsrfSecret() {
+    const fromCookie = getCookie('csrfSecret') || getCookie('x-csrf-secret');
+    if (fromCookie) return fromCookie;
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const val = localStorage.getItem(localStorage.key(i));
+        if (!val) continue;
+        const m = val.match(/"csrf[_-]?secret"\s*:\s*"([^"]+)"/i);
+        if (m && m[1]) return m[1];
+      }
+    } catch (e) {}
+    return '';
+  }
+
+  function resolveStoreFromEnv() {
+    let primary = getCookie('store_id') || getCookie('storeId') || '';
+    const allIds = [];
+    if (primary && primary.length > 10) allIds.push(primary);
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const val = localStorage.getItem(localStorage.key(i));
+        if (!val) continue;
+        if (!primary) {
+          const pm = val.match(/"(?:primaryStore|store|primaryStoreId|storeId|store_id)"\s*:\s*(?:\{[^}]*"storeId"\s*:\s*)?"([a-f0-9\-]{36})"/i);
+          if (pm && pm[1]) {
+            primary = pm[1];
+            if (!allIds.includes(primary)) allIds.push(primary);
+          }
+        }
+        const sm = val.match(/"secondaryStore(?:Ids)?"\s*:\s*(?:\[\s*"([a-f0-9\-]{36})"|\{[^}]*"storeId"\s*:\s*"([a-f0-9\-]{36})")/i);
+        const secId = sm && (sm[1] || sm[2]);
+        if (secId && !allIds.includes(secId)) allIds.push(secId);
+      }
+    } catch (e) {}
+    return { primary, allIds };
+  }
+
+  function slugify(text) {
+    return (text || '').toString().toLowerCase().trim()
+      .replace(/[\s\W-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'product';
   }
 
   function generateUUID() {
@@ -253,81 +396,226 @@ async (args) => {
     const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
     return Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, '0')).join('');
   }
+"""
 
-  const storeId = getCookie('store_id') || 'c48dd700-4314-4cc1-bffa-e1344e0298dc';
+JS_RESOLVE_STORE_SCRIPT = r"""
+async (args) => {
+  const { latitude, longitude, appVersion, compatibleComponents, includeSecondary, fallbackStoreId } = args;
+__COMMON_HELPERS__
+
+  const envStore = resolveStoreFromEnv();
+  let storeId = envStore.primary || fallbackStoreId;
+  let storeIdsList = [storeId];
+
   const xsrfToken = getCookie('XSRF-TOKEN') || '';
-  const csrfSecret = getCookie('csrfSecret') || '';
+  const csrfSecret = findCsrfSecret();
   const sessionId = getCookie('session_id') || generateUUID();
-  const deviceId = getCookie('unique_browser_id') || generateUUID();
-  const urlPath = '/user-search-service/api/v3/search';
+  const deviceId = getCookie('device_id') || getCookie('unique_browser_id') || generateUUID();
 
-  const COMPATIBLE_COMPONENTS = ',NEW_BILL_INFO,RE_PROMISE_ETA_ORDER_SCREEN_ENABLED,SUPERSTORE_V1,MANUALLY_APPLIED_DELIVERY_FEE_RECEIVABLE,MARKETPLACE_REPLACEMENT,ZEPTO_PASS:5,CART_REDESIGN_ENABLED,SHIPMENT_WIDGETIZATION_ENABLED,TABBED_CAROUSEL_V2,24X7_ENABLED_V1,PROMO_CASH:0,HOMEPAGE_V2,SUPER_SAVER:1,NO_PLATFORM_CHECK_ENABLED_V2,HP_V4_FEED,GIFT_CARD,SCLP_ADD_MONEY,GIFTING_ENABLED,OFSE,WIDGET_BASED_ETA,PC_REVAMP_1,NEW_ETA_BANNER,NO_COST_EMI_V1,ITEMISATION_ENABLED,SWAP_AND_SAVE_ON_CART,WIDGET_RESTRUCTURE,PRICING_CAMPAIGN_ID,BACHAT_FOR_ALL,TABBED_CAROUSEL_V3,MULTITAB_V2,VERTICAL_FEED_PRODUCT_GRID,CART_LMS:2,SAMPLING_UPSELL_CAMPAIGN,DISCOUNTED_ADDONS_ENABLED,UPSELL_COUPON_SS:0,SIZE_EXCHANGE_ENABLED,ENABLE_FLOATING_CART_BUTTON,SAMPLING_V3,HYBRID_CAMPAIGN,';
+  try {
+    const urlPath = '/lms/api/v2/get_page';
+    const qs = `?latitude=${latitude}&longitude=${longitude}&page_type=HOME&version=v2&show_new_eta_banner=true&page_size=3&enforce_platform_type=DESKTOP`;
+    const reqId = generateUUID();
+    const paramStr = ['', deviceId, 'get', reqId, xsrfToken, urlPath].join('|');
+    const signature = await sha256Hex(paramStr);
+    const timezone = await sha256Hex(signature);
+    const headers = {
+      'accept': 'application/json, text/plain, */*',
+      'app_sub_platform': 'WEB',
+      'app_version': appVersion,
+      'appversion': appVersion,
+      'auth_from_cookie': 'true',
+      'auth_revamp_flow': 'v2',
+      'compatible_components': compatibleComponents,
+      'marketplace_type': 'SUPER_SAVER',
+      'platform': 'WEB',
+      'source': 'DIRECT',
+      'tenant': 'ZEPTO',
+      'device_id': deviceId,
+      'deviceid': deviceId,
+      'session_id': sessionId,
+      'sessionid': sessionId,
+      'store_id': storeId,
+      'storeid': storeId,
+      'store_ids': storeIdsList.join(','),
+      'request-signature': signature,
+      'x-timezone': timezone,
+      'request_id': reqId,
+      'requestid': reqId,
+      'x-without-bearer': 'true'
+    };
+    if (xsrfToken) headers['x-xsrf-token'] = xsrfToken;
+    if (csrfSecret) headers['x-csrf-secret'] = csrfSecret;
+
+    const res = await fetch('https://bff-gateway.zepto.com' + urlPath + qs, {
+      method: 'GET',
+      headers,
+      credentials: 'include'
+    });
+    if (!res.ok) {
+      return { ok: false, status: res.status, storeId, storeIds: storeIdsList.join(',') };
+    }
+    const j = await res.json();
+    const ssr = j && j.storeServiceableResponse;
+    if (ssr && ssr.storeId) {
+      storeId = ssr.storeId;
+      const sec = (includeSecondary && Array.isArray(ssr.secondaryStoreIds)) ? ssr.secondaryStoreIds : [];
+      storeIdsList = [storeId, ...sec.filter(id => id && id !== storeId)];
+      return { ok: true, status: res.status, storeId, storeIds: storeIdsList.join(',') };
+    }
+    return { ok: false, status: res.status, error: 'missing_storeServiceableResponse', storeId, storeIds: storeIdsList.join(',') };
+  } catch (e) {
+    return { ok: false, error: e.message || String(e), storeId, storeIds: storeIdsList.join(',') };
+  }
+}
+""".replace("__COMMON_HELPERS__", JS_COMMON_HELPERS)
+
+JS_BLOCKBUSTER_SCRIPT = r"""
+async (args) => {
+  const { maxPages, latitude, longitude, categoryId, subcategoryId, storeId: argStoreId, storeIds: argStoreIds, appVersion, compatibleComponents, fallbackStoreId } = args || {};
+__COMMON_HELPERS__
+
+  const envStore = resolveStoreFromEnv();
+  const storeId = argStoreId || envStore.primary || fallbackStoreId;
+  const storeIds = argStoreIds || (envStore.allIds.length ? envStore.allIds.join(',') : storeId);
+  const xsrfToken = getCookie('XSRF-TOKEN') || '';
+  const csrfSecret = findCsrfSecret();
+  const sessionId = getCookie('session_id') || generateUUID();
+  const deviceId = getCookie('device_id') || getCookie('unique_browser_id') || generateUUID();
+  const urlPath = '/lms/api/v2/get_page';
+
+  let body = {
+    page_type: 'SUBCATEGORY',
+    version: 'v2',
+    latitude: latitude || 12.9716,
+    longitude: longitude || 77.5946,
+    category_id: categoryId,
+    subcategory_id: subcategoryId,
+    page_size: 20,
+    page_identifier: 'browse_category_product',
+    filter_id: '0',
+    subcategory_intent_id: '0',
+    ads_end_range: 0,
+    ads_start_range: 0,
+    atlas_offset: 0,
+    disable_tabs: true,
+    eta_raining: false,
+    infinite_feed_widget_id: 0,
+    is_continuous_feed: true,
+    last_widget_id: 0,
+    oos_end_range: 0,
+    oos_start_range: 0,
+    page_number: 1
+  };
 
   const products = [];
   const seenIds = new Set();
+  let errorStatus = null;
+  let retryAfter = null;
+  let rawCount = 0;
+  let pagesFetched = 0;
+  const limitPages = Math.max(1, maxPages || 1);
 
-  function slugify(text) {
-    return (text || '').toString().toLowerCase().trim()
-      .replace(/[\s\W-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'product';
-  }
+  function parseProductNode(item, pageNum) {
+    if (!item || typeof item !== 'object') return;
+    const prod = item.product || (item.productResponse && item.productResponse.product) || (item.item && item.item.product) || item;
+    const variant = item.productVariant || (item.productResponse && item.productResponse.productVariant) || (item.item && item.item.productVariant) || item;
+    const realProd = (prod && prod.product) || prod;
 
-  function addProduct(p, pageNum) {
-    if (!p) return;
-    const prod = p.product || (p.productResponse && p.productResponse.product) || p;
-    const variant = p.productVariant || (p.productResponse && p.productResponse.productVariant) || p;
-    const mrp = (p.mrp || (variant && variant.mrp) || 0) / 100;
-    const price = (p.discountedSellingPrice || p.sellingPrice || (variant && variant.discountedSellingPrice) || (variant && variant.sellingPrice) || mrp || 0) / 100;
+    const rawMrp = (item.mrp ?? (variant && variant.mrp) ?? (prod && prod.mrp) ?? (realProd && realProd.mrp) ?? 0);
+    const rawPrice = (
+      item.discountedSellingPrice ?? item.sellingPrice ??
+      (variant && (variant.discountedSellingPrice ?? variant.sellingPrice)) ??
+      (prod && (prod.discountedSellingPrice ?? prod.sellingPrice)) ??
+      (realProd && (realProd.discountedSellingPrice ?? realProd.sellingPrice)) ??
+      rawMrp
+    );
+    const mrp = rawMrp / 100;
+    const price = rawPrice / 100;
+    if (price <= 0 || mrp <= 0) return;
 
-    // Strict client-side price filter
-    if (price <= 0 || mrp <= 0 || price > maxPrice) return;
-
-    const id = (variant && variant.id) || (prod && prod.id) || p.id;
+    const id = (variant && variant.id) || item.id || (realProd && realProd.id) || (prod && prod.id);
     if (!id || seenIds.has(id)) return;
-    seenIds.add(id);
 
-    const name = (prod && prod.name) || (p && p.name) || '';
-    if (!name || !name.trim()) return;
+    const name = String((realProd && realProd.name) || (prod && prod.name) || item.name || '').trim();
+    if (!name) return;
+    seenIds.add(id);
+    rawCount++;
+
+    let discount = (item.discountPercent !== undefined && item.discountPercent !== null) ? item.discountPercent :
+                   (variant && variant.discountPercent !== undefined && variant.discountPercent !== null) ? variant.discountPercent :
+                   (prod && prod.discountPercent !== undefined && prod.discountPercent !== null) ? prod.discountPercent : null;
+    if ((discount === null || discount === undefined) && mrp > price) {
+      discount = Math.round(((mrp - price) / mrp) * 100);
+    }
+    discount = discount || 0;
 
     const isOOS = Boolean(
-      p.outOfStock || (variant && variant.outOfStock) || p.isOutOfStock ||
+      item.outOfStock || (prod && prod.outOfStock) || (variant && variant.outOfStock) ||
+      item.isOutOfStock || (prod && prod.isOutOfStock) ||
       (variant && variant.inventory && variant.inventory.quantity <= 0) ||
-      (variant && variant.quantity === 0) || p.availableQuantity === 0
+      (variant && variant.quantity === 0) ||
+      item.availableQuantity === 0 || (prod && prod.availableQuantity === 0) ||
+      (variant && variant.isActive === false) || item.isActive === false
     );
 
-    const discount = mrp > price ? Math.round(((mrp - price) / mrp) * 100) : 0;
-    const slug = (prod && prod.slug) || slugify(name);
-    const pvid = (variant && variant.id) || '';
+    const slug = (realProd && realProd.slug) || (prod && prod.slug) || slugify(name);
+    const pvid = (variant && variant.id) || id || '';
     const url = pvid ? ('https://www.zepto.com/pn/' + slug + '/pvid/' + pvid) : ('https://www.zepto.com/pn/' + slug);
 
     products.push({
-      id: id,
-      name: name.trim(),
-      mrp: mrp,
-      price: price,
-      discount: discount,
+      id,
+      name,
+      mrp,
+      price,
+      discount,
       outOfStock: isOOS,
-      url: url,
+      url,
       page: pageNum
     });
   }
 
-  for (let page = 0; page < maxPages; page++) {
+  function traverseWidgets(list, pageNum) {
+    if (!Array.isArray(list)) return;
+    for (const w of list) {
+      if (!w) continue;
+      const wName = String(w.widgetName || '');
+      const wId = String(w.widgetId || '');
+      if (wName.includes('CROSS_SELL') || wId.includes('CROSS_SELL')) continue;
+      if (wId === 'TITLE_WIDGET' || wId === 'TOP_FILTERS_WIDGET') continue;
+
+      const resolverItems = (w.data && w.data.resolver && w.data.resolver.data && Array.isArray(w.data.resolver.data.items))
+        ? w.data.resolver.data.items
+        : [];
+      const directItems = (w.data && Array.isArray(w.data.items)) ? w.data.items :
+                          (w.data && Array.isArray(w.data.products) ? w.data.products :
+                          (Array.isArray(w.items) ? w.items :
+                          (Array.isArray(w.products) ? w.products : [])));
+
+      for (const item of [...resolverItems, ...directItems]) {
+        if (!item) continue;
+        if (item.productResponse) {
+          parseProductNode(item.productResponse, pageNum);
+        } else if (Array.isArray(item.items)) {
+          for (const sub of item.items) {
+            if (sub && sub.type === 'MEDIA_ITEM') continue;
+            if (sub && sub.data && (sub.data.product || sub.data.sellingPrice || sub.data.productVariant)) {
+              parseProductNode(sub.data, pageNum);
+            }
+          }
+        } else if (item.product || item.productVariant || item.sellingPrice) {
+          parseProductNode(item.data || item, pageNum);
+        }
+      }
+
+      if (Array.isArray(w.widgets)) traverseWidgets(w.widgets, pageNum);
+      if (w.data && Array.isArray(w.data.widgets)) traverseWidgets(w.data.widgets, pageNum);
+    }
+  }
+
+  for (let page = 1; page <= limitPages; page++) {
     const requestId = generateUUID();
-    const filterId = generateUUID();
-
-    const requestBody = {
-      query: query,
-      pageNumber: page,
-      intentId: generateUUID(),
-      mode: 'SHOW_ALL_RESULTS',
-      userSessionId: sessionId,
-      filterId: filterId,
-      rangeFilters: { price: { min: 0, max: maxPrice } },
-      requestMeta: { filterMode: 1 }
-    };
-
-    const bodyStr = JSON.stringify(requestBody);
+    const bodyStr = JSON.stringify(body);
     const signParams = {
       body: bodyStr,
       deviceId: deviceId,
@@ -344,11 +632,11 @@ async (args) => {
       'accept': 'application/json, text/plain, */*',
       'content-type': 'application/json',
       'app_sub_platform': 'WEB',
-      'app_version': '18.1.1',
-      'appversion': '18.1.1',
+      'app_version': appVersion,
+      'appversion': appVersion,
       'auth_from_cookie': 'true',
       'auth_revamp_flow': 'v2',
-      'compatible_components': COMPATIBLE_COMPONENTS,
+      'compatible_components': compatibleComponents,
       'marketplace_type': 'SUPER_SAVER',
       'platform': 'WEB',
       'source': 'DIRECT',
@@ -359,7 +647,7 @@ async (args) => {
       'sessionid': sessionId,
       'store_id': storeId,
       'storeid': storeId,
-      'store_ids': storeId,
+      'store_ids': storeIds,
       'request-signature': signature,
       'x-timezone': timezone,
       'request_id': requestId,
@@ -373,215 +661,279 @@ async (args) => {
     try {
       const res = await fetch('https://bff-gateway.zepto.com' + urlPath, {
         method: 'POST',
-        headers: headers,
+        headers,
         credentials: 'include',
+        mode: 'cors',
         body: bodyStr
       });
-      if (!res.ok) break;
+      if (!res.ok) {
+        errorStatus = res.status;
+        retryAfter = res.headers.get('retry-after');
+        break;
+      }
       json = await res.json();
     } catch (e) {
+      errorStatus = e.message || 'fetch_error';
       break;
     }
 
-    if (!json) break;
+    pagesFetched++;
+    const widgets = (json.pageLayout && json.pageLayout.widgets) || json.layout || [];
+    traverseWidgets(widgets, page);
 
-    // Track total valid product objects seen on this page (regardless of price limit)
-    let rawItemsSeenOnPage = 0;
+    const endOfPage = Boolean(json.endOfPage || (json.pageLayout && json.pageLayout.endOfPage));
+    const nextParams = (json.pageLayout && json.pageLayout.nextPageParams) || json.nextPageParams;
+    if (endOfPage || !nextParams || page >= limitPages) break;
 
-    const layout = Array.isArray(json.layout) ? json.layout :
-                   (json.pageLayout && Array.isArray(json.pageLayout.widgets) ? json.pageLayout.widgets :
-                   (json.widgets || []));
-
-    for (const w of layout) {
-      if (!w) continue;
-      const wName = w.widgetName || '';
-      const wId = w.widgetId || '';
-      if (wName.includes('CROSS_SELL') || wId.includes('CROSS_SELL')) continue;
-      if (wId === 'TITLE_WIDGET' || wId === 'TOP_FILTERS_WIDGET') continue;
-
-      const resolver = (w.data && w.data.resolver) || {};
-      const rData = resolver.data || {};
-      const items = rData.items || (w.data && w.data.items) || [];
-
-      for (const item of items) {
-        if (!item) continue;
-        if (item.productResponse) {
-          rawItemsSeenOnPage++;
-          addProduct(item.productResponse, page + 1);
-        } else if (Array.isArray(item.items)) {
-          for (const sub of item.items) {
-            if (sub && sub.type !== 'MEDIA_ITEM' && sub.data) {
-              rawItemsSeenOnPage++;
-              addProduct(sub.data, page + 1);
-            }
-          }
-        } else if (item.product || item.productVariant || item.sellingPrice) {
-          rawItemsSeenOnPage++;
-          addProduct(item.data || item, page + 1);
-        }
-      }
-    }
-
-    const directItems = (json.data && Array.isArray(json.data.items)) ? json.data.items :
-                        (Array.isArray(json.items) ? json.items : []);
-    for (const dItem of directItems) {
-      rawItemsSeenOnPage++;
-      addProduct(dItem.productResponse || dItem, page + 1);
-    }
-
-    // Only terminate pagination if server reported endOfPage or absolutely zero raw items returned
-    if (json.hasReachedEnd || rawItemsSeenOnPage === 0) {
-      break;
-    }
-
-    await new Promise(r => setTimeout(r, 650 + Math.random() * 350));
+    body = Object.assign({}, body, nextParams);
+    await new Promise(r => setTimeout(r, 1200 + Math.random() * 500));
   }
 
-  return products;
+  return { products, rawCount, pagesFetched, errorStatus, retryAfter };
 }
-"""
+""".replace("__COMMON_HELPERS__", JS_COMMON_HELPERS)
 
 
-async def scan_quick_deals(categories: list = None, max_pages: int = None, max_price: float = None) -> list:
-    categories = categories or QUICK_SCAN_CATEGORIES
-    max_pages = max_pages or PAGES_PER_CATEGORY
-    max_price = max_price or MAX_PRICE
+# ==================== SCANNER ====================
 
-    log(f"\n==================================================")
-    log(f"🚀 Launching Headless Chrome for Zepto Quick Scan")
-    log(f"   Max Price: ₹{max_price:.0f} | Pages: {max_pages} per category")
-    log(f"   Categories ({len(categories)}): {', '.join(categories)}")
-    log(f"==================================================")
+async def scan_top_picks(max_pages: int = None) -> tuple:
+    """
+    Scan Blockbuster Top Picks only (1 API call by default when store_cache.json is warm).
+    Returns (deals_list, scan_succeeded_bool).
+    """
+    max_pages = max_pages or PAGES_PER_BLOCKBUSTER
+    log("\n==================================================")
+    log("🚀 Launching Headless Chrome — Blockbuster Top Picks Only")
+    log(f"   Max Pages: {max_pages} | Min Discount: {MIN_DISCOUNT_PERCENT}% | Secondary Stores: {INCLUDE_SECONDARY_STORES}")
+    log("==================================================")
 
-    all_found = []
-    seen_keys = set()
     profile_dir = BASE_DIR / 'chrome_profile'
+    cached_store = load_cached_store()
 
     async with async_playwright() as p:
-        # Launch Chrome with persistent profile to maintain AWS WAF tokens and cookies across runs
-        context = await p.chromium.launch_persistent_context(
-            user_data_dir=str(profile_dir),
-            channel='chrome',
-            headless=True,
-            args=[
-                '--disable-blink-features=AutomationControlled',
-                '--no-sandbox',
-                '--disable-dev-shm-usage',
-                '--disable-gpu'
-            ],
-            user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-            viewport={'width': 1366, 'height': 768},
-            geolocation={'latitude': USER_LATITUDE, 'longitude': USER_LONGITUDE},
-            permissions=['geolocation']
-        )
+        context = None
+        try:
+            cleanup_stale_chrome_profile(profile_dir)
 
-        page = context.pages[0] if context.pages else await context.new_page()
+            context = await p.chromium.launch_persistent_context(
+                user_data_dir=str(profile_dir),
+                channel='chrome',
+                headless=True,
+                args=[
+                    '--disable-blink-features=AutomationControlled',
+                    '--no-sandbox',
+                    '--disable-dev-shm-usage',
+                    '--disable-gpu'
+                ],
+                viewport={'width': 1366, 'height': 768},
+                geolocation={'latitude': USER_LATITUDE, 'longitude': USER_LONGITUDE},
+                permissions=['geolocation']
+            )
 
-        log("[1/3] Navigating to zepto.com to acquire session & solve AWS WAF...")
-        await page.goto('https://www.zepto.com', wait_until='load', timeout=35000)
+            page = context.pages[0] if context.pages else await context.new_page()
 
-        # Wait up to 12s polling cookies until XSRF-TOKEN or csrfSecret is present
-        cookie_ready = False
-        for i in range(12):
-            await page.wait_for_timeout(1000)
+            # Match the installed Chrome version cleanly instead of hardcoding Chrome/131 or leaking HeadlessChrome
             try:
-                # context.cookies() never fails due to page navigation
-                ctx_cookies = await context.cookies()
-                ctx_cookie_names = {c['name'] for c in ctx_cookies}
-                if 'XSRF-TOKEN' in ctx_cookie_names or 'csrfSecret' in ctx_cookie_names:
-                    cookie_ready = True
-                    log(f"  ✔ Zepto session cookies ready (verified via context after {i + 1}s).")
-                    break
+                raw_ua = await page.evaluate("() => navigator.userAgent")
+                real_ua = raw_ua.replace("HeadlessChrome/", "Chrome/")
+                cdp = await context.new_cdp_session(page)
+                await cdp.send("Network.setUserAgentOverride", {"userAgent": real_ua})
+            except Exception as ue:
+                log(f"  [!] Warning setting native Chrome UA: {ue}")
 
-                # Also try document.cookie safely
-                cookies_str = await page.evaluate("() => document.cookie || ''")
-                if 'XSRF-TOKEN' in cookies_str or 'csrfSecret' in cookies_str:
-                    cookie_ready = True
-                    log(f"  ✔ Zepto session cookies ready (verified via DOM after {i + 1}s).")
-                    break
+            # Network listeners reveal real HTTP status codes & Retry-After even when CORS hides them from fetch()
+            def on_response(resp):
+                if 'bff-gateway.zepto.com' in resp.url and resp.status >= 400:
+                    ra = resp.headers.get('retry-after')
+                    acao = resp.headers.get('access-control-allow-origin')
+                    log(f"  [NET] {resp.request.method} {resp.url.split('?')[0]} -> HTTP {resp.status} (retry-after={ra}, acao={acao})")
+
+            def on_request_failed(req):
+                if 'bff-gateway.zepto.com' in req.url:
+                    log(f"  [NET] FAILED {req.method} {req.url.split('?')[0]} ({req.failure})")
+
+            page.on('response', on_response)
+            page.on('requestfailed', on_request_failed)
+
+            log("[1/2] Navigating to zepto.com to acquire session & solve AWS WAF...")
+            for nav_attempt in range(2):
+                try:
+                    await page.goto('https://www.zepto.com', wait_until='domcontentloaded', timeout=30000)
+                    if 'zepto.com' in page.url and 'chrome-error' not in page.url:
+                        break
+                except Exception as e:
+                    log(f"  [!] Navigation attempt {nav_attempt + 1} warning: {e}")
+                    if nav_attempt == 0:
+                        await asyncio.sleep(3)
+
+            if 'zepto.com' not in page.url or 'chrome-error' in page.url:
+                log(f"  ✖ Failed to load zepto.com cleanly (url={page.url}). Aborting run.")
+                return [], False
+
+            cookie_ready = False
+            for i in range(12):
+                await page.wait_for_timeout(1000)
+                try:
+                    ctx_cookie_names = {c['name'] for c in await context.cookies()}
+                    if 'XSRF-TOKEN' in ctx_cookie_names or 'csrfSecret' in ctx_cookie_names:
+                        cookie_ready = True
+                        log(f"  ✔ Zepto session cookies ready (after {i + 1}s).")
+                        break
+                except Exception:
+                    continue
+
+            if not cookie_ready:
+                log("  ⚠ Session cookies not detected after 12s; continuing with fallback headers.")
+
+            try:
+                await page.wait_for_load_state('load', timeout=8000)
             except Exception:
-                # Catch navigation or execution context destroyed errors during AWS WAF reload / Next.js navigation
-                continue
+                pass
+            await asyncio.sleep(2.0)
 
-        if not cookie_ready:
-            log("  ⚠ Note: Session cookies not detected after 12s; continuing with fallback headers.")
+            # Use cached store IDs whenever fresh so normal runs make strictly 1 API call
+            if cached_store:
+                resolved_store_id = cached_store['store_id']
+                resolved_store_ids = cached_store.get('store_ids') or resolved_store_id
+                log(f"  ✔ Using cached store: {resolved_store_id} (store_ids: {resolved_store_ids})")
+            else:
+                resolved_store_id = FALLBACK_STORE_ID
+                resolved_store_ids = FALLBACK_STORE_ID
+                log("  [i] Store cache miss/expired; resolving serviceable store ID once...")
+                for attempt in range(2):
+                    try:
+                        res = await page.evaluate(JS_RESOLVE_STORE_SCRIPT, {
+                            'latitude': USER_LATITUDE,
+                            'longitude': USER_LONGITUDE,
+                            'appVersion': APP_VERSION,
+                            'compatibleComponents': COMPATIBLE_COMPONENTS,
+                            'includeSecondary': INCLUDE_SECONDARY_STORES,
+                            'fallbackStoreId': FALLBACK_STORE_ID
+                        })
+                        if isinstance(res, dict) and res.get('storeId'):
+                            resolved_store_id = res['storeId']
+                            resolved_store_ids = res.get('storeIds') or resolved_store_id
+                            if res.get('ok'):
+                                save_cached_store(resolved_store_id, resolved_store_ids)
+                                log(f"  ✔ Resolved & cached store: {resolved_store_id} (store_ids: {resolved_store_ids})")
+                            else:
+                                log(f"  ⚠ Store resolve degraded ({res.get('status') or res.get('error')}); using {resolved_store_ids} without caching.")
+                            break
+                    except Exception as e:
+                        if attempt == 0:
+                            await asyncio.sleep(2.5)
+                        else:
+                            log(f"  [!] Store resolve failed ({e}); using fallback store.")
 
-        log(f"\n[2/3] Scanning {len(categories)} categories ({max_pages} pages each)...")
-
-        for idx, cat in enumerate(categories, start=1):
-            log(f"  [{idx:02d}/{len(categories):02d}] Fetching \"{cat}\" (pages 1-{max_pages} ≤ ₹{max_price:.0f})...")
-
-            cat_products = []
+            log(f"\n[2/2] Fetching 🔥 Blockbuster Deals — Top Picks (≤{max_pages} page(s))...")
+            bb_result = {}
             for attempt in range(2):
                 try:
-                    cat_products = await page.evaluate(JS_SCANNER_SCRIPT, {
-                        'query': cat,
+                    bb_result = await page.evaluate(JS_BLOCKBUSTER_SCRIPT, {
                         'maxPages': max_pages,
-                        'maxPrice': max_price
+                        'latitude': USER_LATITUDE,
+                        'longitude': USER_LONGITUDE,
+                        'categoryId': BLOCKBUSTER_CATEGORY_ID,
+                        'subcategoryId': BLOCKBUSTER_TOP_PICKS_SCID,
+                        'storeId': resolved_store_id,
+                        'storeIds': resolved_store_ids,
+                        'appVersion': APP_VERSION,
+                        'compatibleComponents': COMPATIBLE_COMPONENTS,
+                        'fallbackStoreId': FALLBACK_STORE_ID
                     })
                     break
                 except Exception as e:
-                    if attempt == 0:
-                        log(f"      [!] Retrying \"{cat}\" after navigation settle delay ({e})...")
-                        await page.wait_for_timeout(2000)
-                    else:
-                        log(f"      ✖ Error fetching \"{cat}\": {e}")
+                    if attempt == 0 and 'Execution context was destroyed' in str(e):
+                        log(f"  [!] Page navigated during eval; retrying once ({e})...")
+                        await asyncio.sleep(2.5)
+                        continue
+                    log(f"  ✖ Error fetching Blockbuster Top Picks: {e}")
+                    return [], False
 
-            new_count = 0
-            for item in cat_products:
-                # Filter out out-of-stock items
-                if item.get('outOfStock'):
-                    continue
+            if not isinstance(bb_result, dict):
+                log("  ✖ Unexpected empty response from Blockbuster Top Picks.")
+                return [], False
 
-                # Allow items if discount >= MIN_DISCOUNT_PERCENT OR flash deal price <= Rs.5
-                discount = item.get('discount', 0)
+            bb_products = bb_result.get('products', [])
+            raw_count = bb_result.get('rawCount', 0)
+            pages_fetched = bb_result.get('pagesFetched', 0)
+            err_status = bb_result.get('errorStatus')
+            retry_after = bb_result.get('retryAfter')
+
+            if err_status:
+                extra = f", retry-after={retry_after}" if retry_after else ""
+                log(f"  ✖ Blockbuster Top Picks stopped with error: {err_status}{extra}")
+                if pages_fetched == 0:
+                    return [], False
+
+            in_stock = [it for it in bb_products if not it.get('outOfStock')]
+            top_discounts = sorted((it.get('discount', 0) for it in in_stock), reverse=True)[:5]
+            log(f"  ✔ Fetched {pages_fetched} page(s): {raw_count} raw items, {len(in_stock)} in-stock (top discounts: {top_discounts})")
+
+            deals = []
+            seen_keys = set()
+            for item in in_stock:
                 price = item.get('price', 999)
-                if not (discount >= MIN_DISCOUNT_PERCENT or price <= 5):
-                    continue
+                discount = item.get('discount', 0)
+                if discount >= MIN_DISCOUNT_PERCENT or price <= 5:
+                    dedup_key = str(item.get('id') or item.get('url') or item['name'])
+                    if dedup_key not in seen_keys:
+                        seen_keys.add(dedup_key)
+                        item['category'] = 'Blockbuster — Top Picks'
+                        item['is_blockbuster'] = True
+                        deals.append(item)
 
-                dedup_key = str(item.get('id') or item.get('url') or item['name'])
-                if dedup_key not in seen_keys:
-                    seen_keys.add(dedup_key)
-                    item['category'] = cat
-                    all_found.append(item)
-                    new_count += 1
+            log(f"  ✔ {len(deals)} unique in-stock deals match (>= {MIN_DISCOUNT_PERCENT}% off or ≤ ₹5).")
+            return deals, True
 
-            log(f"      ✔ Found {len(cat_products)} raw items ({new_count} unique deal items in-stock)")
-
-            # Safe delay between categories
-            await asyncio.sleep(0.8 + 0.4 * (idx % 2))
-
-        await context.close()
-
-    log(f"\n[3/3] Completed scan: {len(all_found)} total deals collected.")
-    return all_found
+        finally:
+            if context:
+                try:
+                    await context.close()
+                except Exception as ce:
+                    log(f"[!] Warning closing browser context: {ce}")
 
 
 # ==================== MAIN RUNNER ====================
 
-def run_once(is_test: bool = False):
+def run_once(batch: str = 'TOP', is_test: bool = False):
+    if BOT_PAUSED:
+        log("\n[i] Zepto Quick Scan Bot is PAUSED (BOT_PAUSED=true in .env). Skipping scan.")
+        return
+
     start_time = datetime.now()
-    log(f"\n[{start_time.strftime('%Y-%m-%d %H:%M:%S')}] Starting Zepto Quick Scan run...")
+    log(f"\n[{start_time.strftime('%Y-%m-%d %H:%M:%S')}] Starting Zepto Blockbuster Top Picks scan (arg={batch})...")
 
-    categories = QUICK_SCAN_CATEGORIES if not is_test else QUICK_SCAN_CATEGORIES[:2]
-    max_pages = PAGES_PER_CATEGORY if not is_test else 2
+    async def _run_with_timeout():
+        return await asyncio.wait_for(scan_top_picks(max_pages=PAGES_PER_BLOCKBUSTER), timeout=180)
 
-    deals = asyncio.run(scan_quick_deals(categories=categories, max_pages=max_pages))
+    scan_ok = False
+    deals = []
+    try:
+        deals, scan_ok = asyncio.run(_run_with_timeout())
+    except asyncio.TimeoutError:
+        log("[!] Error: scan_top_picks timed out after 180 seconds.")
+    except Exception as e:
+        log(f"[!] Error during scan: {e}")
 
-    # Sort deals by discount percentage descending, then price ascending
+    if not scan_ok:
+        log(f"⚠ Scan did not succeed; preserving previous {LATEST_RESULTS_FILE.name} and {STATE_FILE.name}.")
+        duration = (datetime.now() - start_time).total_seconds()
+        log(f"✨ Run ended unsuccessfully in {duration:.1f}s.")
+        return
+
     deals.sort(key=lambda x: (-x.get('discount', 0), x.get('price', 0)))
+    atomic_write_json(LATEST_RESULTS_FILE, deals)
+    log(f"✔ Saved {len(deals)} deals to {LATEST_RESULTS_FILE.name}")
 
-    # Save complete latest deals file
-    with open(LATEST_RESULTS_FILE, 'w', encoding='utf-8') as f:
-        json.dump(deals, f, indent=2, ensure_ascii=False)
-    log(f"✔ Saved full list of {len(deals)} deals to {LATEST_RESULTS_FILE.name}")
-
-    # Deduplicate against previous state with hourly, daily refresh & 15-day mute rules
     state = load_state()
     today_str = datetime.now().strftime("%Y-%m-%d")
     now_ts = datetime.now().timestamp()
+
     fresh_deals = []
-    pending_state_updates = {}
+    fresh_ids = []
+    pending_alert_updates = {}
+    silent_updates = {}
 
     for item in deals:
         item_id = str(item.get('id') or item.get('url') or item['name'])
@@ -590,9 +942,8 @@ def run_once(is_test: bool = False):
         should_alert = False
 
         if not existing:
-            # 1. Brand new item: alert immediately
             should_alert = True
-            pending_state_updates[item_id] = {
+            pending_alert_updates[item_id] = {
                 'name': item['name'],
                 'price': price,
                 'mrp': item['mrp'],
@@ -608,47 +959,37 @@ def run_once(is_test: bool = False):
         else:
             old_price = float(existing.get('price', price))
 
-            if price != old_price:
-                if price < old_price:
-                    # 2a. Price dropped: alert immediately, reset consecutive days and clear mute
-                    should_alert = True
-                    updated = dict(existing)
-                    updated.update({
-                        'name': item['name'],
-                        'price': price,
-                        'mrp': item['mrp'],
-                        'discount': item['discount'],
-                        'category': item.get('category'),
-                        'url': item.get('url'),
-                        'last_alerted_date': today_str,
-                        'last_alerted_ts': now_ts,
-                        'consecutive_days_same_price': 1,
-                        'muted_until_ts': 0.0
-                    })
-                    pending_state_updates[item_id] = updated
-                else:
-                    # 2b. Price increased: update stored price in state, do NOT break active mute
-                    updated = dict(existing)
-                    updated.update({
-                        'price': price,
-                        'mrp': item['mrp'],
-                        'discount': item['discount']
-                    })
-                    muted_until = existing.get('muted_until_ts', 0.0)
-                    if now_ts >= muted_until and existing.get('last_alerted_date') != today_str:
-                        should_alert = True
-                        updated.update({
-                            'last_alerted_date': today_str,
-                            'last_alerted_ts': now_ts,
-                            'consecutive_days_same_price': 1
-                        })
-                    pending_state_updates[item_id] = updated
+            if price < old_price:
+                # Price dropped: alert immediately, reset consecutive days and clear mute
+                should_alert = True
+                updated = dict(existing)
+                updated.update({
+                    'name': item['name'],
+                    'price': price,
+                    'mrp': item['mrp'],
+                    'discount': item['discount'],
+                    'category': item.get('category'),
+                    'url': item.get('url'),
+                    'last_alerted_date': today_str,
+                    'last_alerted_ts': now_ts,
+                    'consecutive_days_same_price': 1,
+                    'muted_until_ts': 0.0
+                })
+                pending_alert_updates[item_id] = updated
+            elif price > old_price:
+                # Price increased: silently update stored price without alerting or breaking any active mute
+                updated = dict(existing)
+                updated.update({
+                    'price': price,
+                    'mrp': item['mrp'],
+                    'discount': item['discount']
+                })
+                silent_updates[item_id] = updated
             else:
-                # 3. Price remains the SAME
-                muted_until = existing.get('muted_until_ts', 0.0)
-                consecutive_days = existing.get('consecutive_days_same_price', 1)
+                # Price unchanged
+                muted_until = float(existing.get('muted_until_ts', 0.0))
+                consecutive_days = int(existing.get('consecutive_days_same_price', 1))
 
-                # If 15-day mute expired, reset consecutive days to 0 so post-mute alert records as Day 1
                 if muted_until > 0 and now_ts >= muted_until:
                     consecutive_days = 0
                     muted_until = 0.0
@@ -657,65 +998,56 @@ def run_once(is_test: bool = False):
                 updated['muted_until_ts'] = muted_until
                 updated['consecutive_days_same_price'] = consecutive_days
 
-                if now_ts < muted_until:
-                    # Within active 15-day mute: do not alert
-                    should_alert = False
-                    pending_state_updates[item_id] = updated
-                elif existing.get('last_alerted_date') == today_str:
-                    # Already alerted today at same price: do not alert
-                    should_alert = False
-                    pending_state_updates[item_id] = updated
+                if now_ts < muted_until or existing.get('last_alerted_date') == today_str:
+                    silent_updates[item_id] = updated
+                elif consecutive_days < 2:
+                    should_alert = True
+                    updated.update({
+                        'last_alerted_date': today_str,
+                        'last_alerted_ts': now_ts,
+                        'consecutive_days_same_price': consecutive_days + 1
+                    })
+                    pending_alert_updates[item_id] = updated
                 else:
-                    # New calendar day! ("It should refresh every day")
-                    if consecutive_days < 2:
-                        should_alert = True
-                        updated.update({
-                            'last_alerted_date': today_str,
-                            'last_alerted_ts': now_ts,
-                            'consecutive_days_same_price': consecutive_days + 1
-                        })
-                        pending_state_updates[item_id] = updated
-                    else:
-                        # Price remained same for whole 2 days! Mute for 15 days
-                        should_alert = False
-                        updated['muted_until_ts'] = now_ts + (15 * 86400)
-                        log(f"  [i] Muting \"{item['name'][:30]}\" for 15 days (same price for 2 days).")
-                        pending_state_updates[item_id] = updated
+                    updated['muted_until_ts'] = now_ts + (15 * 86400)
+                    log(f"  [i] Muting \"{item['name'][:30]}\" for 15 days (alerted 2 consecutive days at same price).")
+                    silent_updates[item_id] = updated
 
         if should_alert:
             fresh_deals.append(item)
+            fresh_ids.append(item_id)
 
-    log(f"✔ {len(fresh_deals)} deals ready for Telegram alert (after hourly/daily/15-day filters).")
+    log(f"✔ {len(fresh_deals)} deals ready for Telegram alert (after dedup/daily/15-day filters).")
 
-    # Send alerts to Telegram
-    notify_success = notify_deals(fresh_deals, is_test=is_test)
+    state.update(silent_updates)
+    if is_test:
+        log("[i] --test mode: skipping Telegram send and alert-state commit.")
+    elif fresh_deals:
+        delivered_ids = notify_deals(fresh_deals, fresh_ids)
+        for item_id in delivered_ids:
+            if item_id in pending_alert_updates:
+                state[item_id] = pending_alert_updates[item_id]
+        failed_count = len(fresh_ids) - len(delivered_ids)
+        if failed_count > 0:
+            log(f"⚠ {failed_count} deal(s) failed Telegram send and will retry next run.")
 
-    # Only commit updated state if Telegram send succeeded (or if no deals to notify)
-    if notify_success or not fresh_deals:
-        state.update(pending_state_updates)
-
-        # Clean inactive state records older than 30 days
-        cutoff_time = now_ts - (30 * 86400)
-        cleaned_state = {}
-        for k, v in state.items():
-            ts = v.get('last_alerted_ts', 0)
-            if ts >= cutoff_time or v.get('muted_until_ts', 0) > now_ts:
-                cleaned_state[k] = v
-        save_state(cleaned_state)
-        log("✔ State updated and saved.")
-    else:
-        log("⚠ Notice: Telegram alerts failed. State not updated so deals will retry on next run.")
+    cutoff_time = now_ts - (30 * 86400)
+    cleaned_state = {
+        k: v for k, v in state.items()
+        if v.get('last_alerted_ts', 0) >= cutoff_time or v.get('muted_until_ts', 0) > now_ts
+    }
+    save_state(cleaned_state)
+    log("✔ State updated and saved atomically.")
 
     duration = (datetime.now() - start_time).total_seconds()
     log(f"✨ Run completed in {duration:.1f}s.")
 
 
 def run_loop(interval_seconds: int = 3600):
-    log(f"\n==================================================")
-    log(f"🕒 Zepto Quick Scan Daemon Started")
+    log("\n==================================================")
+    log("🕒 Zepto Blockbuster Top Picks Daemon Started")
     log(f"   Interval: Every {interval_seconds // 60} minutes ({interval_seconds}s)")
-    log(f"   Press Ctrl+C to stop.")
-    log(f"==================================================")
+    log("==================================================")
 
     while True:
         try:
@@ -726,7 +1058,7 @@ def run_loop(interval_seconds: int = 3600):
         except Exception as e:
             log(f"\n[!] Unexpected error during run: {e}")
 
-        log(f"\nSleeping for {interval_seconds // 60} minutes until next hourly scan...")
+        log(f"\nSleeping for {interval_seconds // 60} minutes until next scan...")
         try:
             time.sleep(interval_seconds)
         except KeyboardInterrupt:
@@ -735,16 +1067,24 @@ def run_loop(interval_seconds: int = 3600):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Zepto Quick Scan Deals Bot (Headless)")
-    parser.add_argument('--test', action='store_true', help="Run quick dry-run test (first 2 categories, 2 pages)")
-    parser.add_argument('--loop', action='store_true', help="Run continuously every hour in background")
-    parser.add_argument('--interval', type=int, default=3600, help="Interval in seconds for --loop (default: 3600 = 1 hour)")
-    args = parser.parse_args()
+    try:
+        parser = argparse.ArgumentParser(description="Zepto Blockbuster Top Picks Telegram Bot (Headless)")
+        # Keep --batch accepted for backward compatibility with existing scheduled tasks
+        parser.add_argument('--batch', default='TOP', help="Legacy option (bot now scans Blockbuster Top Picks only)")
+        parser.add_argument('--test', action='store_true', help="Dry-run scan without sending Telegram alerts")
+        parser.add_argument('--loop', action='store_true', help="Run continuously in background")
+        parser.add_argument('--interval', type=int, default=3600, help="Interval in seconds for --loop (default: 3600)")
+        args = parser.parse_args()
 
-    if args.loop:
-        run_loop(interval_seconds=args.interval)
-    else:
-        run_once(is_test=args.test)
+        if args.loop:
+            run_loop(interval_seconds=args.interval)
+        else:
+            run_once(batch=args.batch, is_test=args.test)
+    except BaseException as e:
+        if isinstance(e, SystemExit) and e.code == 0:
+            return
+        log(f"\n[FATAL CRASH] Top-level crash caught:\n{traceback.format_exc()}")
+        raise
 
 
 if __name__ == '__main__':
