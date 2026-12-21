@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zepto Deals Tracker & Product Sorter
 // @namespace    https://github.com/jairaj26/zepto-deals
-// @version      1.1.0
+// @version      1.2.0
 // @description  Find 70%+ deals, browse subcategories, sort by discount, and view products in a clean 5-column grid on Zepto.
 // @author       jairaj26
 // @match        *://*.zepto.com/*
@@ -38,6 +38,10 @@
   const CATEGORY_TTL_MS = 7 * 24 * 60 * 60 * 1000; 
   const MAX_SELECTED_PER_CATEGORY = 2; // Strict limit: max 2 subcategories per category
   const MAX_PAGES_PER_SUBCAT = 10;
+  const WAVE_CONCURRENCY = 4;        // Parallel pages per wave after seeding Page 1
+  const WAVE_ATLAS_STEP = 18;        // Safe step vs observed organic ~16-23 to minimize gaps (dupes auto-deduped)
+  const WAVE_DELAY_MIN_MS = 850;
+  const WAVE_DELAY_JITTER_MS = 350;
   const ALL_CATEGORIES_LAYOUT_ID = '9277';
   const DEALS_HUB_LAYOUT_ID = '32927';
   const DEFAULT_LATITUDE = 12.9716; // Generic Central Bengaluru fallback
@@ -972,7 +976,7 @@
     const effectiveMaxPages = category.isSpecial ? Math.min(maxPages, 3) : maxPages;
     const products = [];
     const seenKeys = new Set();
-    let body = {
+    const baseBody = {
       page_type: 'SUBCATEGORY', version: 'v2',
       latitude: (capturedLocation && capturedLocation.latitude) ? capturedLocation.latitude : DEFAULT_LATITUDE,
       longitude: (capturedLocation && capturedLocation.longitude) ? capturedLocation.longitude : DEFAULT_LONGITUDE,
@@ -984,37 +988,8 @@
       is_continuous_feed: true, last_widget_id: 0, oos_end_range: 0, oos_start_range: 0, page_number: 1
     };
 
-    let page = 1;
-    while (page <= effectiveMaxPages) {
-      updateStatusFn(`Extracting: ${subcategory.title} (Page ${page})`);
-      if (page > 1) {
-        await new Promise(r => setTimeout(r, 900 + Math.random() * 600));
-      }
-
-      let data;
-      try {
-        data = await fetchBffPage(body);
-      } catch (e) {
-        const msg = String(e.message || '');
-        const isRateLimit = e.status === 429 || msg.includes('429');
-        if (control) {
-          control.errorStatus = e.status || msg;
-          if (isRateLimit) {
-            control.rateLimited = true;
-            control.retryAfter = e.retryAfter || null;
-          } else {
-            control.consecutiveFailures = (control.consecutiveFailures || 0) + 1;
-          }
-        }
-        if (isRateLimit) {
-          updateStatusFn(`Rate limited (429) on ${subcategory.title}; keeping collected items.`);
-        }
-        break;
-      }
-
-      if (control) control.consecutiveFailures = 0;
-
-      const widgets = (data.pageLayout && data.pageLayout.widgets) || [];
+    function appendFromResponse(data) {
+      const widgets = (data && data.pageLayout && data.pageLayout.widgets) || [];
       const extracted = extractProductsFromWidgets(widgets, category, subcategory, true);
       for (const item of extracted) {
         const key = item.id || item.url || (item.name + ':' + item.price);
@@ -1023,13 +998,125 @@
           products.push(item);
         }
       }
+      const endOfPage = Boolean((data && data.endOfPage) || (data && data.pageLayout && data.pageLayout.endOfPage));
+      const nextParams = (data && data.pageLayout && data.pageLayout.nextPageParams) || (data && data.nextPageParams) || null;
+      return { endOfPage, nextParams };
+    }
 
-      const endOfPage = data.pageLayout && data.pageLayout.endOfPage;
-      const nextParams = data.pageLayout && data.pageLayout.nextPageParams;
-      if (endOfPage || !nextParams) break;
+    function recordError(e) {
+      const msg = String((e && e.message) || '');
+      const isRateLimit = (e && e.status === 429) || msg.includes('429');
+      if (control) {
+        control.errorStatus = (e && e.status) || msg;
+        if (isRateLimit) {
+          control.rateLimited = true;
+          control.retryAfter = (e && e.retryAfter) || null;
+        }
+      }
+      return isRateLimit;
+    }
 
-      body = Object.assign({}, body, nextParams);
-      page++;
+    // Step 1: Seed Page 1 sequentially to obtain real nextPageParams (infinite_feed_widget_id, last_widget_id, atlas_offset, etc.)
+    updateStatusFn(`Extracting: ${subcategory.title} (Page 1)`);
+    let page1Data;
+    try {
+      page1Data = await fetchBffPage(baseBody);
+    } catch (e) {
+      const isRateLimit = recordError(e);
+      if (!isRateLimit && control) control.consecutiveFailures = (control.consecutiveFailures || 0) + 1;
+      if (isRateLimit) updateStatusFn(`Rate limited (429) on ${subcategory.title}; keeping collected items.`);
+      return products;
+    }
+
+    if (control) control.consecutiveFailures = 0;
+    const p1Meta = appendFromResponse(page1Data);
+    if (p1Meta.endOfPage || !p1Meta.nextParams || effectiveMaxPages <= 1) {
+      return products;
+    }
+
+    // Step 2: Fetch subsequent pages in seeded parallel waves
+    let nextPage = 2;
+    let seedParams = p1Meta.nextParams;
+    let waveIndex = 0;
+
+    while (nextPage <= effectiveMaxPages) {
+      if (waveIndex > 0) {
+        await new Promise(r => setTimeout(r, WAVE_DELAY_MIN_MS + Math.random() * WAVE_DELAY_JITTER_MS));
+      }
+
+      const waveCount = Math.min(WAVE_CONCURRENCY, effectiveMaxPages - nextPage + 1);
+      const endPageLabel = nextPage + waveCount - 1;
+      updateStatusFn(
+        waveCount === 1
+          ? `Extracting: ${subcategory.title} (Page ${nextPage})`
+          : `Extracting: ${subcategory.title} (Pages ${nextPage}–${endPageLabel})`
+      );
+
+      const baseOffset = Number(seedParams.atlas_offset) || 0;
+      const baseAdsStart = Number(seedParams.ads_start_range) || 0;
+      const baseAdsEnd = Number(seedParams.ads_end_range) || baseOffset;
+
+      const waveBodies = [];
+      for (let i = 0; i < waveCount; i++) {
+        if (i === 0) {
+          // First page in the wave uses the exact server-issued cursor
+          waveBodies.push(Object.assign({}, baseBody, seedParams, { page_number: nextPage }));
+        } else {
+          const delta = WAVE_ATLAS_STEP * i;
+          waveBodies.push(Object.assign({}, baseBody, seedParams, {
+            page_number: nextPage + i,
+            atlas_offset: baseOffset + delta,
+            ads_start_range: baseAdsStart + delta,
+            ads_end_range: baseAdsEnd + delta
+          }));
+        }
+      }
+
+      const settled = await Promise.all(
+        waveBodies.map(wb =>
+          fetchBffPage(wb)
+            .then(data => ({ ok: true, data }))
+            .catch(err => ({ ok: false, err }))
+        )
+      );
+
+      let hitRateLimit = false;
+      let anySucceeded = false;
+      let sawEnd = false;
+      let lastGoodNextParams = null;
+      let maxAtlasSeen = baseOffset - 1;
+
+      for (const r of settled) {
+        if (r.ok) {
+          anySucceeded = true;
+          const meta = appendFromResponse(r.data);
+          if (meta.endOfPage) sawEnd = true;
+          if (meta.nextParams) {
+            const nextOffset = Number(meta.nextParams.atlas_offset) || 0;
+            if (nextOffset >= maxAtlasSeen) {
+              maxAtlasSeen = nextOffset;
+              lastGoodNextParams = meta.nextParams;
+            }
+          }
+        } else if (recordError(r.err)) {
+          hitRateLimit = true;
+        }
+      }
+
+      if (hitRateLimit) {
+        updateStatusFn(`Rate limited (429) on ${subcategory.title}; keeping collected items.`);
+        break;
+      }
+      if (!anySucceeded) {
+        if (control) control.consecutiveFailures = (control.consecutiveFailures || 0) + 1;
+        break;
+      }
+      if (control) control.consecutiveFailures = 0;
+      if (sawEnd || !lastGoodNextParams) break;
+
+      seedParams = lastGoodNextParams;
+      nextPage += waveCount;
+      waveIndex++;
     }
     return products;
   }
