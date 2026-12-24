@@ -39,7 +39,7 @@ console.log('Updated index.html.');
 const userScriptHeader = `// ==UserScript==
 // @name         Zepto Deals Tracker & Product Sorter
 // @namespace    https://github.com/jairaj26/zepto-deals
-// @version      1.2.0
+// @version      1.2.1
 // @description  Find 70%+ deals, browse subcategories, sort by discount, and view products in a clean 5-column grid on Zepto.
 // @author       jairaj26
 // @match        *://*.zepto.com/*

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zepto Deals Tracker & Product Sorter
 // @namespace    https://github.com/jairaj26/zepto-deals
-// @version      1.2.0
+// @version      1.2.1
 // @description  Find 70%+ deals, browse subcategories, sort by discount, and view products in a clean 5-column grid on Zepto.
 // @author       jairaj26
 // @match        *://*.zepto.com/*
@@ -43,7 +43,6 @@
   const WAVE_DELAY_MIN_MS = 850;
   const WAVE_DELAY_JITTER_MS = 350;
   const ALL_CATEGORIES_LAYOUT_ID = '9277';
-  const DEALS_HUB_LAYOUT_ID = '32927';
   const DEFAULT_LATITUDE = 12.9716; // Generic Central Bengaluru fallback
   const DEFAULT_LONGITUDE = 77.5946;
 
@@ -53,15 +52,6 @@
     subCategoryId: 'f09d83f6-d14b-4402-a12a-a01c7c8738d0',
     slug: 'blockbuster-deals',
     isSpecial: true
-  };
-
-  const DEALS_HUB_CATEGORY = {
-    name: 'Deals Hub (All Categories)',
-    categoryId: 'deals-hub-32927',
-    subCategoryId: DEALS_HUB_LAYOUT_ID,
-    slug: 'deals-32927',
-    isSpecial: true,
-    isDealsHub: true
   };
 
   const BLOCKBUSTER_SUBCATEGORIES = [
@@ -630,51 +620,11 @@
       c.categoryId !== BLOCKBUSTER_CATEGORY.categoryId && 
       (c.name || '').toLowerCase() !== 'blockbuster deals'
     );
-    // Return Blockbuster Deals + Deals Hub (32927) pinned at top, followed by standard categories
-    return [BLOCKBUSTER_CATEGORY, DEALS_HUB_CATEGORY, ...cleanList];
+    // Return Blockbuster Deals pinned at top, followed by standard categories
+    return [BLOCKBUSTER_CATEGORY, ...cleanList];
   }
 
   async function getSubcategories(category, forceRefresh) {
-    if (category.isDealsHub || category.categoryId === DEALS_HUB_CATEGORY.categoryId) {
-      const key = SUBCATS_PREFIX + category.categoryId;
-      if (!forceRefresh) {
-        const cached = cacheGet(key);
-        if (cached && isFresh(cached.cachedAt, 60 * 60 * 1000)) return cached.tabs;
-      }
-      const text = await fetchZeptoPage(`/pip/deals/${DEALS_HUB_LAYOUT_ID}`);
-      const seenPath = new Set();
-      const tabs = [];
-      for (const tile of extractJsonObjects(text, '{"deeplinkUrl"')) {
-        const m = /\/uncl\/products\/([0-9a-f-]{36})/i.exec(tile.deeplinkUrl || '');
-        if (m && !seenPath.has(m[1])) {
-          seenPath.add(m[1]);
-          tabs.push({
-            title: tile.name || tile.title || `Deals Section ${tabs.length + 1}`,
-            categoryId: DEALS_HUB_CATEGORY.categoryId,
-            subCategoryId: m[1],
-            path: `/uncl/products/${m[1]}`,
-            isDealsHub: true
-          });
-        }
-      }
-      const re = /\/uncl\/products\/([0-9a-f-]{36})/gi;
-      let m;
-      while ((m = re.exec(text)) !== null) {
-        if (!seenPath.has(m[1])) {
-          seenPath.add(m[1]);
-          tabs.push({
-            title: `Deals Collection ${tabs.length + 1}`,
-            categoryId: DEALS_HUB_CATEGORY.categoryId,
-            subCategoryId: m[1],
-            path: `/uncl/products/${m[1]}`,
-            isDealsHub: true
-          });
-        }
-      }
-      if (tabs.length > 0) cacheSet(key, { tabs, cachedAt: Date.now() });
-      return tabs;
-    }
-
     if (category.isSpecial || category.categoryId === BLOCKBUSTER_CATEGORY.categoryId) {
       const key = SUBCATS_PREFIX + category.categoryId;
       if (!forceRefresh) {
@@ -949,12 +899,6 @@
 
   async function getDeals(category, subcategory, updateStatusFn, maxPages = MAX_PAGES_PER_SUBCAT, control = null) {
     if (control && control.rateLimited) return [];
-
-    if (category.isDealsHub || subcategory.isDealsHub) {
-      updateStatusFn(`Extracting Deals Hub: ${subcategory.title}...`);
-      const text = await fetchZeptoPage(subcategory.path);
-      return extractProductsFromRscText(text, category, subcategory, true, null);
-    }
 
     if (subcategory.isPipSubLayout && subcategory.layoutId) {
       updateStatusFn(`Extracting: ${subcategory.title}...`);
@@ -1962,7 +1906,7 @@
 
     const csvSafe = (val) => {
       let s = String(val || '');
-      if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+      if (/^[=+\\-@\\t\\r]/.test(s)) s = "'" + s;
       return '"' + s.replace(/"/g, '""') + '"';
     };
 
@@ -2124,12 +2068,17 @@
   }
 
   function refreshDisabledState(subListEl, category) {
-    const unlimited = Boolean(category && (category.isSpecial || category.isDealsHub));
+    const unlimited = Boolean(category && category.isSpecial);
     const atLimit = !unlimited && selectionCountForCategory(category.categoryId) >= MAX_SELECTED_PER_CATEGORY;
     subListEl.querySelectorAll('.zd-subcat').forEach(row => {
       const cb = row.querySelector('input[type=checkbox]');
       if (!cb.checked) { row.classList.toggle('disabled', atLimit); cb.disabled = atLimit; }
     });
+  }
+
+  function collapseAllCategories() {
+    document.querySelectorAll('#zdeals-body .zd-subcat-list').forEach(el => el.remove());
+    document.querySelectorAll('#zdeals-body .zd-cat.expanded').forEach(row => row.classList.remove('expanded'));
   }
 
   function buildPanel() {
@@ -2533,11 +2482,7 @@
       if (flat.length === 0) return;
 
       selections.clear();
-      document.querySelectorAll('#zdeals-body .zd-subcat').forEach(row => {
-        row.classList.remove('disabled');
-        const cb = row.querySelector('input[type=checkbox]');
-        if (cb) { cb.checked = false; cb.disabled = false; }
-      });
+      collapseAllCategories();
 
       fetchBtn.disabled = true;
       
@@ -2585,23 +2530,32 @@
           </div>
           <span class="zd-chevron">▶</span>
         `;
-        let expanded = false, subListEl = null;
 
         row.addEventListener('click', async () => {
-          if (expanded) { subListEl.remove(); row.classList.remove('expanded'); expanded = false; return; }
-          expanded = true; row.classList.add('expanded');
-          subListEl = document.createElement('div'); subListEl.className = 'zd-subcat-list';
+          const isExpanded = row.classList.contains('expanded');
+          const existingList = row.nextElementSibling && row.nextElementSibling.classList.contains('zd-subcat-list')
+            ? row.nextElementSibling
+            : null;
+          if (isExpanded) {
+            if (existingList) existingList.remove();
+            row.classList.remove('expanded');
+            return;
+          }
+          row.classList.add('expanded');
+          const subListEl = document.createElement('div');
+          subListEl.className = 'zd-subcat-list';
           subListEl.innerHTML = '<div class="zd-loading">Loading subcategories...</div>';
           row.insertAdjacentElement('afterend', subListEl);
 
           try {
             const subs = await getSubcategories(cat);
+            if (!row.classList.contains('expanded') || !subListEl.isConnected) return;
             subListEl.innerHTML = '';
             subs.forEach(sub => {
               const subRow = document.createElement('label'); subRow.className = 'zd-subcat';
               const checkbox = document.createElement('input'); checkbox.type = 'checkbox';
               checkbox.addEventListener('change', () => {
-                const unlimited = Boolean(cat.isSpecial || cat.isDealsHub);
+                const unlimited = Boolean(cat.isSpecial);
                 if (!unlimited && checkbox.checked && selectionCountForCategory(cat.categoryId) >= MAX_SELECTED_PER_CATEGORY) { 
                   checkbox.checked = false; 
                   return; 
