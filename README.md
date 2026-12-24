@@ -8,7 +8,7 @@
 An open-source toolkit and headless background automation to discover, track, and alert on deep discount deals (**≥ 50% OFF**, **flash ₹1–₹5 items**, and **Quick Scan ≤ ₹100**) on **Zepto**.
 
 Includes two powerful ways to track deals:
-1. **🤖 Automated Headless Telegram Bot** (`zepto_quick_scan.py`): Runs silently in the background on your PC via Windows Task Scheduler. Checks **Blockbuster Deals — Top Picks** using a single API call (`POST /lms/api/v2/get_page`, with cached serviceable store IDs), enforces smart deduplication, and sends instant alerts to Telegram.
+1. **🤖 Automated Headless Telegram Bot** (`zepto_quick_scan.py`): Runs locally via Playwright (supports both single-shot and a fast persistent `--loop` daemon). Monitors **Blockbuster Deals — Top Picks** plus 10 curated main subcategories using `POST /lms/api/v2/get_page`, enforces custom discount thresholds, deduplicates deals, and sends instant Telegram alerts.
 2. **🌐 Interactive Browser Userscript & Bookmarklet** (`zepto_deals.user.js`): Browse live inventory, sort by discount, filter subcategories, and search products directly on `zepto.com` with a 5-column product grid and CSV export.
 
 > 🌐 **1-Click Web Installer**: [https://jairaj26.github.io/zepto-deals/](https://jairaj26.github.io/zepto-deals/)  
@@ -38,13 +38,17 @@ Includes two powerful ways to track deals:
 ## 🤖 Part 1: Automated Headless Telegram Bot
 
 ### How It Works
-Zepto protects its endpoints with strict AWS WAF Bot Control that challenges automated server IPs (such as GitHub Actions or cloud VPS). The headless scanner runs locally on your PC via Playwright:
-* Launches Google Chrome headless with a persistent browser profile (`chrome_profile/`), matching your installed Chrome version cleanly (no stale UA or `HeadlessChrome` leak).
+Zepto protects its endpoints with AWS WAF Bot Control. The scanner runs locally on your PC via Playwright:
+* Uses a persistent browser profile (`chrome_profile/`), matching your installed Chrome version cleanly (no stale UA or `HeadlessChrome` leak).
+* In **`--loop` daemon mode**, keeps **one** headless Chrome context alive across hourly cycles (recycled every 24h), cutting scan overhead from cold-launching every run down to seconds.
 * Reads authentic session cookies (`XSRF-TOKEN`, `csrfSecret`, `device_id`, `session_id`) and caches your serviceable store IDs (`store_cache.json`, 12-hour TTL, including secondary stores by default to match Zepto web).
-* **Single API Call (`Blockbuster Deals — Top Picks`)**: Fetches `POST /lms/api/v2/get_page` for **Blockbuster Top Picks** (`page_number: 1`, `PAGES_PER_BLOCKBUSTER=1` by default) to keep request volume minimal and avoid 429 rate limits.
-* **Alert Threshold**: Alerts on in-stock items with discount `≥ MIN_DISCOUNT_PERCENT` (default `50% OFF`) or flash deals priced `≤ ₹5`.
-* **Playwright Network Diagnostics**: Logs real HTTP status codes, `Retry-After`, and CORS failure reasons even when in-page `fetch()` throws `Failed to fetch`.
-* Formats and batches alerts cleanly for Telegram without distracting image previews, committing alert state per delivered chunk with atomic writes.
+* **Curated `get_page` Watchlist** (avoids the blocked `/user-search-service/api/v3/search` endpoint):
+  * **Blockbuster — Top Picks** (1 page): `≥ 50% OFF` (or `≤ ₹5`)
+  * **Staples** (`Atta`, `Dals & Pulses`, `Oil`, `Rice & More`, 2 pages each): `> 50% OFF` (or `≤ ₹5`)
+  * **Tea & Coffee** (2 pages each): `> 50% OFF`, except **Green Tea** must be `> 85% OFF` (or `≤ ₹5`)
+  * **Sweets & Snacks** (`Indian Mithai`, `Pastries & Cakes`, `Chips & Crisps`, `Namkeens`, 2 pages each): `> 69% OFF` (or `≤ ₹5`)
+* **Playwright Network Diagnostics & 429 Safety**: Logs real HTTP status codes, `Retry-After`, and CORS failure reasons, paces subcategories `2–3s` apart, and stops cleanly on `429`.
+* Formats alerts concisely (product name, price/MRP, discount, link — no extra header line) and commits state per delivered Telegram chunk with atomic writes.
 
 ---
 
@@ -72,12 +76,16 @@ Edit `.env`:
 TELEGRAM_BOT_TOKEN="123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ"
 TELEGRAM_CHAT_ID="987654321"
 
-# Blockbuster Top Picks Parameters
+# Watchlist Parameters
 BOT_PAUSED=false
 PAGES_PER_BLOCKBUSTER=1
+PAGES_PER_SUBCATEGORY=2
 MIN_DISCOUNT_PERCENT=50
+SUBCAT_DELAY_MIN_SEC=2.0
+SUBCAT_DELAY_MAX_SEC=3.0
 INCLUDE_SECONDARY_STORES=true
 STORE_CACHE_TTL_SECONDS=43200
+BROWSER_RECYCLE_SECONDS=86400
 
 # Link text on Telegram
 STORE_LINK_TEXT=Buy on Zepto ⚡️
@@ -96,7 +104,11 @@ USER_LONGITUDE=77.5946
 
 ### Running the Bot
 
-* **Run Once (Blockbuster Top Picks)**:
+> **Important — Pick ONE automatic scheduling option (not both):**
+> - **Windows Task Scheduler (`setup_task.bat`)**: Runs `zepto_quick_scan.py` automatically at **`:02` of every hour** in the background, even after reboots. If you use this, **do not** also run `--loop` (running both scans twice per hour and can fight over `chrome_profile/`).
+> - **Persistent Daemon (`--loop`)**: Keeps one headless Chrome context alive across hourly cycles (faster per cycle, no cold launch), but only runs while the terminal process is open. Use this *instead of* Task Scheduler.
+
+* **Run Once (Full Watchlist)**:
   ```bash
   python zepto_quick_scan.py
   ```
@@ -106,38 +118,35 @@ USER_LONGITUDE=77.5946
   python zepto_quick_scan.py --test
   ```
 
-* **Run Continuous Loop (Background Daemon)**:
+* **Run Persistent Daemon (Alternative to Task Scheduler — keeps one Chrome session alive)**:
   ```bash
   python zepto_quick_scan.py --loop --interval 3600
   ```
 
-*(Legacy `--batch A` / `--batch B` flags are still accepted as no-ops so existing scheduled tasks continue running cleanly.)*
+*(Legacy `--batch A` / `--batch B` flags are still accepted as no-ops so older scheduled tasks continue running cleanly.)*
 
 ---
 
 ### 24/7 Windows Task Scheduler Setup
 
-To run the bot silently in the background every half-hour and automatically restart after PC reboots:
+To run the bot silently in the background once every hour (at `:02`) and automatically after PC reboots:
 
 1. Right-click **`setup_task.bat`** and select **"Run as administrator"** (or double-click it and accept the UAC elevation prompt).
-2. The installer will remove the legacy single task and register the dual batch tasks:
-   * **`ZeptoQuickScanBot_BatchA`**: Runs hourly at the **`:02` minute mark** (Staples & Grocery).
-   * **`ZeptoQuickScanBot_BatchB`**: Runs hourly at the **`:32` minute mark** (Personal Care & Home).
+2. The installer removes the legacy dual-batch tasks (`ZeptoQuickScanBot_BatchA` / `ZeptoQuickScanBot_BatchB`) and registers a single hourly task:
+   * **`ZeptoQuickScanBot`**: Runs once every hour at the **`:02` minute mark**.
    * **Battery & AC Support**: Executes reliably on both battery and AC power (prevents `0x800710e0` battery blocks).
    * **Missed Task Catch-up**: Runs missed scans automatically when your PC wakes from sleep (`StartWhenAvailable`).
 
 **Useful Task Scheduler Commands:**
 ```cmd
 :: Trigger an immediate run
-schtasks /run /tn "ZeptoQuickScanBot_BatchA"
-schtasks /run /tn "ZeptoQuickScanBot_BatchB"
+schtasks /run /tn "ZeptoQuickScanBot"
 
-:: Check status and next run times
+:: Check status and next run time
 schtasks /query /tn "ZeptoQuickScanBot*" /v /fo LIST
 
-:: Delete scheduled tasks
-schtasks /delete /tn "ZeptoQuickScanBot_BatchA" /f
-schtasks /delete /tn "ZeptoQuickScanBot_BatchB" /f
+:: Delete scheduled task
+schtasks /delete /tn "ZeptoQuickScanBot" /f
 ```
 
 ---
@@ -165,13 +174,14 @@ By running 100% client-side in your desktop or mobile browser:
 ---
 
 ### Key Features
-- **🚀 Zero DOM Scraping**: Fetches directly via Zepto's Next.js RSC and BFF Gateway APIs.
-- **⚡ Blockbuster Deals Hub**: Pinned at the top of the category drawer with live dynamic refresh.
-- **🔍 Quick Scan**: Scans all 11 categories in one click for items ≤ ₹51 directly in the browser.
-- **🛍️ Zepto-Style 5-Column Grid**: Beautiful modal displaying product cards with discount badges, MRP, selling price, and instant links.
+- **🚀 Zero DOM Scraping**: Fetches directly via Zepto's Next.js RSC and BFF Gateway APIs with seeded parallel wave pagination (`WAVE_CONCURRENCY = 4`) and `429` early-stop.
+- **🗂️ Keywords & Categories Tabs**:
+  - **Keywords tab**: One-click API search buttons for 15 everyday staples/categories plus **🔥 Blockbuster Top Picks** in an 8 × 2 grid.
+  - **Categories tab**: Browse **45+ live categories** (including `Blockbuster Deals`, `Kitchen & Dining`, `Electronics & Appliances`, `Home Needs`, `Beauty & Personal Care`, and more) with auto-collapse after fetching.
+- **🛍️ Zepto-Style 5-Column Grid**: New tab displaying product cards with discount badges, MRP, selling price, and instant links.
 - **📦 Stock & Availability Detection**: Accurately detects Out-of-Stock (OOS) items.
-- **🔍 Real-Time Dropdown Filters**: Filter by Subcategory, Minimum Discount (50%+, 60%+, 70%+), In-Stock only, and Price sorting.
-- **📥 CSV Export**: Export all filtered deals with product titles, discounts, and prices in 1 click.
+- **🔍 Real-Time Filters & Sorting**: Filter by search text, subcategory, minimum discount, max price, and availability; sort by discount, price, MRP, or name.
+- **📥 CSV Export**: Export all visible filtered deals in 1 click (with formula-injection escaping).
 
 ---
 
@@ -210,7 +220,7 @@ By running 100% client-side in your desktop or mobile browser:
 
 - **100% Client-Side**: All browser requests occur directly between your browser and Zepto's official endpoints.
 - **Zero Data Collection**: No cookies, session headers, GPS coordinates, or personal credentials are sent to any third-party server.
-- **Git Safety**: The included `.gitignore` protects `.env`, `chrome_profile/`, `deals_state.json`, and scan logs from being tracked in version control.
+- **Git Safety**: The included `.gitignore` protects `.env`, `chrome_profile/`, `deals_state.json`, `latest_deals.json`, `store_cache.json`, and scan logs from being tracked in version control.
 - **Open Source**: Every line of code is completely transparent and inspectable in this repository.
 
 ---

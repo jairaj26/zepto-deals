@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Zepto Deals Tracker & Product Sorter
 // @namespace    https://github.com/jairaj26/zepto-deals
-// @version      1.2.1
+// @version      1.2.2
 // @description  Find 70%+ deals, browse subcategories, sort by discount, and view products in a clean 5-column grid on Zepto.
 // @author       jairaj26
 // @match        *://*.zepto.com/*
@@ -1976,17 +1976,6 @@
       #zdeals-panel #zdeals-search-btn:hover { background: #4300c7; }
       #zdeals-panel #zdeals-search-btn:disabled { background: #cbd5e1; cursor: not-allowed; }
 
-      /* Quick Actions row (Quick Scan <51 and Blockbuster Top Picks side-by-side) */
-      #zdeals-panel .zd-quick-actions { display: flex; gap: 8px; padding: 8px 14px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; }
-      #zdeals-panel #zdeals-quick-scan-btn { flex: 1; padding: 7px 6px; background: #ede9fe; color: #4338ca; border: 1px solid #c7d2fe; border-radius: 8px; font-size: 11.5px; font-weight: 700; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 5px; transition: all 0.15s ease; white-space: nowrap; }
-      #zdeals-panel #zdeals-quick-scan-btn:hover { background: #e0e7ff; border-color: #a5b4fc; color: #3730a3; }
-      #zdeals-panel #zdeals-quick-scan-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-
-      /* Milder warm tone for Blockbuster deals */
-      #zdeals-panel #zdeals-blockbuster-btn { flex: 1; padding: 7px 6px; background: #fff7ed; color: #c2410c; border: 1px solid #fed7aa; border-radius: 8px; font-size: 11.5px; font-weight: 700; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 5px; transition: all 0.15s ease; white-space: nowrap; }
-      #zdeals-panel #zdeals-blockbuster-btn:hover { background: #ffedd5; border-color: #fdba74; color: #9a3412; }
-      #zdeals-panel #zdeals-blockbuster-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-
       #zdeals-panel .zd-tabs { display: flex; background: #f8fafc; border-bottom: 1px solid #e2e8f0; padding: 0 14px; gap: 4px; }
       #zdeals-panel .zd-tab-btn { flex: 1; padding: 9px 8px; background: none; border: none; border-bottom: 2px solid transparent; font-size: 12.5px; font-weight: 600; color: #64748b; cursor: pointer; transition: all 0.15s ease; }
       #zdeals-panel .zd-tab-btn:hover { color: #0f172a; }
@@ -1996,10 +1985,12 @@
       #zdeals-panel .zd-tab-pane.active { display: block; }
 
       #zdeals-keywords-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 12px 14px; }
-      #zdeals-panel .zd-kw-btn { width: 100%; padding: 9px 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 12.5px; font-weight: 600; color: #334155; cursor: pointer; text-align: left; transition: all 0.15s ease; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      #zdeals-panel .zd-kw-btn { width: 100%; height: 36px; padding: 0 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 12.5px; font-weight: 600; color: #334155; cursor: pointer; display: flex; align-items: center; text-align: left; transition: all 0.15s ease; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       #zdeals-panel .zd-kw-btn:hover:not(:disabled) { background: #ede9fe; border-color: #c4b5fd; color: #4c1d95; }
       #zdeals-panel .zd-kw-btn.active { background: #5300f8; border-color: #5300f8; color: #ffffff; }
       #zdeals-panel .zd-kw-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+      #zdeals-panel .zd-kw-btn.zd-kw-bb { background: #fff7ed; color: #c2410c; border-color: #fed7aa; font-size: 10.5px; padding: 0 7px; font-weight: 700; }
+      #zdeals-panel .zd-kw-btn.zd-kw-bb:hover:not(:disabled) { background: #ffedd5; border-color: #fdba74; color: #9a3412; }
 
       #zdeals-body { background: #ffffff; }
       #zdeals-panel .zd-cat { padding: 12px 18px; cursor: pointer; border-bottom: 1px solid #f1f5f9; display: flex; justify-content: space-between; align-items: center; font-weight: 500; color: #334155; transition: background 0.15s; }
@@ -2039,7 +2030,7 @@
     btn.dataset.state = '';
     btn.style.background = '';
     const n = totalSelectionCount();
-    btn.textContent = n > 0 ? `Fetch Deals (${n} selected)` : 'Select subcategories';
+    btn.textContent = n > 0 ? `Fetch Deals (${n} selected)` : 'Select a keyword or subcategory';
     btn.disabled = n === 0;
   }
 
@@ -2106,16 +2097,6 @@
         </div>
         <button id="zdeals-search-btn">Search</button>
       </div>
-      <div class="zd-quick-actions">
-        <button id="zdeals-quick-scan-btn" title="Quick Scan (≤₹51, 2 pages) across daily essentials">
-          <span>⚡</span>
-          <span>Quick Scan ≤₹51</span>
-        </button>
-        <button id="zdeals-blockbuster-btn" title="Scan Zepto's curated Blockbuster Top Picks (≤2 pages) in 1-click">
-          <span>🔥</span>
-          <span>Blockbuster Top Picks</span>
-        </button>
-      </div>
       <div class="zd-tabs" role="tablist">
         <button class="zd-tab-btn active" id="zdeals-tab-keywords" type="button" role="tab" aria-selected="true">Keywords</button>
         <button class="zd-tab-btn" id="zdeals-tab-categories" type="button" role="tab" aria-selected="false">Categories</button>
@@ -2135,8 +2116,6 @@
     const searchInput = document.getElementById('zdeals-search-input');
     const searchBtn = document.getElementById('zdeals-search-btn');
     const searchClear = document.getElementById('zdeals-search-clear');
-    const quickScanBtn = document.getElementById('zdeals-quick-scan-btn');
-    const blockbusterBtn = document.getElementById('zdeals-blockbuster-btn');
     const fetchBtn = document.getElementById('zdeals-fetch-btn');
     const tabKeywordsBtn = document.getElementById('zdeals-tab-keywords');
     const tabCategoriesBtn = document.getElementById('zdeals-tab-categories');
@@ -2165,8 +2144,6 @@
     function setControlsDisabled(disabled) {
       searchBtn.disabled = disabled;
       searchInput.disabled = disabled;
-      if (quickScanBtn) quickScanBtn.disabled = disabled;
-      if (blockbusterBtn) blockbusterBtn.disabled = disabled;
       keywordsGrid.querySelectorAll('.zd-kw-btn').forEach(b => { b.disabled = disabled; });
     }
 
@@ -2213,19 +2190,17 @@
       keywordsGrid.appendChild(btn);
     });
 
-    const QUICK_SCAN_CATEGORIES = [
-      'Grocery',
-      'Dairy',
-      'Masala',
-      'Sauces',
-      'Packaged Goods',
-      'Cleaning',
-      'Household',
-      'Oral Care',
-      'Skincare',
-      'Haircare',
-      'Body Care'
-    ];
+    const blockbusterBtn = document.createElement('button');
+    blockbusterBtn.type = 'button';
+    blockbusterBtn.id = 'zdeals-blockbuster-btn';
+    blockbusterBtn.className = 'zd-kw-btn zd-kw-bb';
+    blockbusterBtn.textContent = '🔥 Blockbuster Top Picks';
+    blockbusterBtn.title = "Scan Zepto's curated Blockbuster Top Picks (≤2 pages) in 1-click";
+    blockbusterBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      triggerBlockbusterScan();
+    });
+    keywordsGrid.appendChild(blockbusterBtn);
 
     searchInput.addEventListener('input', () => {
       searchClear.style.display = searchInput.value.trim() ? 'block' : 'none';
@@ -2286,83 +2261,6 @@
       }
     }
 
-    async function triggerQuickScan() {
-      const maxPrice = 51;
-      const targetQueries = QUICK_SCAN_CATEGORIES;
-
-      selections.clear();
-      document.querySelectorAll('#zdeals-body .zd-subcat').forEach(row => {
-        row.classList.remove('disabled');
-        const cb = row.querySelector('input[type=checkbox]');
-        if (cb) { cb.checked = false; cb.disabled = false; }
-      });
-
-      setControlsDisabled(true);
-      fetchBtn.disabled = true;
-
-      const updateStatus = (msg) => { fetchBtn.textContent = msg; };
-
-      try {
-        if (!capturedHeaders) {
-          await ensureSessionAtStart(updateStatus);
-        }
-
-        const allResults = [];
-        const seenKeys = new Set();
-        const control = { rateLimited: false, consecutiveFailures: 0, errorStatus: null };
-        let stoppedEarly = false;
-
-        for (let i = 0; i < targetQueries.length; i++) {
-          if (control.rateLimited || control.consecutiveFailures >= 2) {
-            stoppedEarly = true;
-            break;
-          }
-          const kw = targetQueries[i];
-          updateStatus(`Quick Scan (${i + 1}/${targetQueries.length}): "${kw}" ≤₹${maxPrice}...`);
-          if (i > 0) {
-            await new Promise(r => setTimeout(r, 1200 + Math.random() * 600));
-          }
-          const res = await getSearchResults(kw, () => {}, { maxPrice, maxPages: 2, control });
-          for (const item of res) {
-            const key = item.id || item.url || (item.name + ':' + item.price);
-            if (!seenKeys.has(key)) {
-              seenKeys.add(key);
-              allResults.push(item);
-            }
-          }
-        }
-
-        fetchedProductsData = allResults.sort((a, b) => b.discountPercent - a.discountPercent);
-        currentSearchQuery = `Quick Deals (≤₹${maxPrice})`;
-        flatSelectionsData = [];
-
-        fetchBtn.dataset.state = 'ready';
-        fetchBtn.dataset.mode = 'quickscan';
-        fetchBtn.textContent = stoppedEarly
-          ? `Stopped (${control.rateLimited ? '429' : 'limit'}) — View ${fetchedProductsData.length} items ≤₹${maxPrice}`
-          : `View Results (${fetchedProductsData.length} items ≤₹${maxPrice})`;
-        fetchBtn.disabled = false;
-
-        const opened = openResultsTab(`Quick Deals (≤₹${maxPrice})`, fetchedProductsData);
-        if (!opened) {
-          fetchBtn.textContent = `🔓 Popup blocked — Click to View Results (${fetchedProductsData.length} items)`;
-        }
-      } catch (err) {
-        console.error('[zdeals]', err);
-        fetchBtn.textContent = 'Quick Scan failed. Retry.';
-        setTimeout(resetFetchButton, 2500);
-      } finally {
-        setControlsDisabled(false);
-      }
-    }
-
-    if (quickScanBtn) {
-      quickScanBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        triggerQuickScan();
-      });
-    }
-
     async function triggerBlockbusterScan() {
       // Clear any search input & existing category selections
       searchInput.value = '';
@@ -2421,13 +2319,6 @@
       }
     }
 
-    if (blockbusterBtn) {
-      blockbusterBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        triggerBlockbusterScan();
-      });
-    }
-
     searchBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       triggerSearch();
@@ -2462,9 +2353,7 @@
       
       // STEP 2: Data is ready, open tab synchronously without popup blocker interference
       if (fetchBtn.dataset.state === 'ready') {
-        if (fetchBtn.dataset.mode === 'quickscan') {
-          openResultsTab(currentSearchQuery || 'Quick Deals', fetchedProductsData);
-        } else if (fetchBtn.dataset.mode === 'search') {
+        if (fetchBtn.dataset.mode === 'search') {
           openResultsTab(`Search: "${currentSearchQuery}"`, fetchedProductsData);
         } else if (fetchBtn.dataset.mode === 'blockbuster') {
           openResultsTab('🔥 Blockbuster Deals — Top Picks', fetchedProductsData);

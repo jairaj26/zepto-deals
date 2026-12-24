@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """
-⚡ Zepto Blockbuster Top Picks Tracker & Telegram Alert Bot
-----------------------------------------------------------
-- Runs headless Google Chrome via Playwright with a persistent profile (`chrome_profile/`).
-- Matches the installed Chrome major version (no stale UA / no HeadlessChrome leak).
-- Caches serviceable store IDs (`store_cache.json`, 12h TTL) so normal runs make
-  ONLY 1 API call: POST /lms/api/v2/get_page for Blockbuster Top Picks (page 1).
-- Logs real HTTP statuses / Retry-After / CORS failure reasons via Playwright listeners.
-- Deduplicates deals using atomic `deals_state.json` updates (daily refresh, price-drop
-  alerts, silent price-increase updates, 15-day mute, per-chunk Telegram commit).
-- Sends cleanly formatted deal alerts to Telegram Bot without images.
+⚡ Zepto Deals Watchlist & Telegram Alert Bot
+---------------------------------------------
+- Monitors Blockbuster Top Picks (1 page) + 10 curated main subcategories via
+  POST /lms/api/v2/get_page (SUBCATEGORY) — avoids the broken /search endpoint.
+- Watchlist rules:
+  * Blockbuster Top Picks: >= 50% OFF (or <= ₹5), 1 page
+  * Staples (Atta, Dals & Pulses, Oil, Rice & More): > 50% OFF (or <= ₹5)
+  * Tea & Coffee: > 50% OFF, except Green Tea > 85% OFF (or <= ₹5)
+  * Sweets & Snacks (Indian Mithai, Pastries & Cakes, Chips & Crisps, Namkeens): > 69% OFF (or <= ₹5)
+- Persistent Playwright daemon mode (`--loop`) keeps ONE headless Chrome context
+  alive across hourly cycles (recycled every 24h) so checks take seconds instead of
+  cold-launching Chrome every run. Also supports single-shot runs & `--test` dry run.
+- Matches installed Chrome UA, caches serviceable store IDs (`store_cache.json`),
+  logs real HTTP statuses / Retry-After via Playwright listeners, stops cleanly on 429,
+  writes JSON atomically, and commits Telegram alert state per delivered chunk.
 """
 
 import os
@@ -17,6 +22,7 @@ import sys
 import html
 import json
 import time
+import random
 import asyncio
 import argparse
 import traceback
@@ -78,14 +84,17 @@ load_dotenv()
 # Scan parameters
 BOT_PAUSED = os.getenv('BOT_PAUSED', 'false').strip().lower() in ('1', 'true', 'yes', 'on')
 PAGES_PER_BLOCKBUSTER = max(1, int(os.getenv('PAGES_PER_BLOCKBUSTER', 1)))
+PAGES_PER_SUBCATEGORY = max(1, int(os.getenv('PAGES_PER_SUBCATEGORY', 2)))
 MIN_DISCOUNT_PERCENT = int(os.getenv('MIN_DISCOUNT_PERCENT', 50))
 STORE_LINK_TEXT = os.getenv('STORE_LINK_TEXT', 'Buy on Zepto ⚡️').strip()
 STORE_CACHE_TTL_SECONDS = int(os.getenv('STORE_CACHE_TTL_SECONDS', 12 * 3600))
+BROWSER_RECYCLE_SECONDS = int(os.getenv('BROWSER_RECYCLE_SECONDS', 24 * 3600))
+SUBCAT_DELAY_MIN_SEC = float(os.getenv('SUBCAT_DELAY_MIN_SEC', 2.0))
+SUBCAT_DELAY_MAX_SEC = float(os.getenv('SUBCAT_DELAY_MAX_SEC', 3.0))
 
 # Delivery coordinates (defaults to Central Bengaluru fallback if unset)
 USER_LATITUDE = float(os.getenv('USER_LATITUDE', 12.9716))
 USER_LONGITUDE = float(os.getenv('USER_LONGITUDE', 77.5946))
-# Default true so store_ids matches Zepto web (PRIMARY_STORE,SECONDARY_STORE)
 INCLUDE_SECONDARY_STORES = os.getenv('INCLUDE_SECONDARY_STORES', 'true').strip().lower() in ('1', 'true', 'yes', 'on')
 
 # Telegram Bot Credentials with fallbacks
@@ -97,10 +106,8 @@ TELEGRAM_CHAT_ID = (
     ''
 ).strip()
 
-APP_VERSION = '18.3.11'
+APP_VERSION = '18.3.12'
 FALLBACK_STORE_ID = 'c48dd700-4314-4cc1-bffa-e1344e0298dc'
-BLOCKBUSTER_CATEGORY_ID = '19c50c75-5341-4617-8519-686ecb46bba6'
-BLOCKBUSTER_TOP_PICKS_SCID = 'f09d83f6-d14b-4402-a12a-a01c7c8738d0'
 
 COMPATIBLE_COMPONENTS = (
     'EXTERNAL_COUPONS,BUNDLE,MULTI_SELLER_ENABLED,ROLLUPS,SCHEDULED_DELIVERY,'
@@ -120,6 +127,96 @@ COMPATIBLE_COMPONENTS = (
     'GIFT_CARD,SCLP_ADD_MONEY,GIFTING_ENABLED,OFSE,SWAP_AND_SAVE_ON_CART,PRICING_CAMPAIGN_ID,'
     'TABBED_CAROUSEL_V3,CART_LMS:2,SIZE_EXCHANGE_ENABLED,SAMPLING_V3,HYBRID_CAMPAIGN,'
 )
+
+# Curated Watchlist (live Zepto category_id / subcategory_id UUIDs)
+# - min_discount_gt: strict ">" check (e.g. 50 means > 50%, 69 means > 69%)
+# - min_discount_ge: inclusive ">=" check (used for Blockbuster Top Picks)
+# - green_tea_gt: stricter ">" threshold when product name mentions "green tea"
+WATCHLIST = [
+    {
+        'label': 'Blockbuster — Top Picks',
+        'category_id': '19c50c75-5341-4617-8519-686ecb46bba6',
+        'subcategory_id': 'f09d83f6-d14b-4402-a12a-a01c7c8738d0',
+        'max_pages': PAGES_PER_BLOCKBUSTER,
+        'min_discount_ge': MIN_DISCOUNT_PERCENT,
+        'is_blockbuster': True,
+    },
+    # Staples (> 50% off)
+    {
+        'label': 'Atta',
+        'category_id': '2f7190d0-7c40-458b-b450-9a1006db3d95',
+        'subcategory_id': '15644eea-d781-4cdd-8d85-e63bd9706b96',
+        'max_pages': PAGES_PER_SUBCATEGORY,
+        'min_discount_gt': 50,
+    },
+    {
+        'label': 'Dals & Pulses',
+        'category_id': '2f7190d0-7c40-458b-b450-9a1006db3d95',
+        'subcategory_id': '59c951bd-4cb4-4659-9467-1e72a8f972d9',
+        'max_pages': PAGES_PER_SUBCATEGORY,
+        'min_discount_gt': 50,
+    },
+    {
+        'label': 'Oil',
+        'category_id': '2f7190d0-7c40-458b-b450-9a1006db3d95',
+        'subcategory_id': '2b5e863c-9497-46ae-a7e9-85f6ef7380da',
+        'max_pages': PAGES_PER_SUBCATEGORY,
+        'min_discount_gt': 50,
+    },
+    {
+        'label': 'Rice & More',
+        'category_id': '2f7190d0-7c40-458b-b450-9a1006db3d95',
+        'subcategory_id': '9798b797-0db0-4b04-b198-31b0a5849318',
+        'max_pages': PAGES_PER_SUBCATEGORY,
+        'min_discount_gt': 50,
+    },
+    # Tea & Coffee (> 50% off, Green Tea > 85% off)
+    {
+        'label': 'Tea',
+        'category_id': 'd7e98d87-6850-4cf9-a37c-e4fa34ae302c',
+        'subcategory_id': '3c1856d3-7dd9-4657-8b14-4f47046c9369',
+        'max_pages': PAGES_PER_SUBCATEGORY,
+        'min_discount_gt': 50,
+        'green_tea_gt': 85,
+    },
+    {
+        'label': 'Coffee',
+        'category_id': 'd7e98d87-6850-4cf9-a37c-e4fa34ae302c',
+        'subcategory_id': '0055bf0a-f578-4fa7-8b98-0c6e446bbe29',
+        'max_pages': PAGES_PER_SUBCATEGORY,
+        'min_discount_gt': 50,
+        'green_tea_gt': 85,
+    },
+    # Sweets & Snacks (> 69% off)
+    {
+        'label': 'Indian Mithai',
+        'category_id': 'adab2f81-7140-4fe9-b8cf-3d809f40e38a',
+        'subcategory_id': 'b353a8f7-7dd6-4efe-954f-45bbddb6be5f',
+        'max_pages': PAGES_PER_SUBCATEGORY,
+        'min_discount_gt': 69,
+    },
+    {
+        'label': 'Pastries & Cakes',
+        'category_id': 'adab2f81-7140-4fe9-b8cf-3d809f40e38a',
+        'subcategory_id': 'fce3a00a-4543-424a-a5af-73bbd2ce3f75',
+        'max_pages': PAGES_PER_SUBCATEGORY,
+        'min_discount_gt': 69,
+    },
+    {
+        'label': 'Chips & Crisps',
+        'category_id': 'd2c2a144-43cd-43e5-b308-92628fa68596',
+        'subcategory_id': 'df4f5100-c02f-4906-83b8-ddb744081a7a',
+        'max_pages': PAGES_PER_SUBCATEGORY,
+        'min_discount_gt': 69,
+    },
+    {
+        'label': 'Namkeens',
+        'category_id': 'd2c2a144-43cd-43e5-b308-92628fa68596',
+        'subcategory_id': 'bfd35e8f-39b8-483f-8e3a-b80231d614ce',
+        'max_pages': PAGES_PER_SUBCATEGORY,
+        'min_discount_gt': 69,
+    },
+]
 
 
 # ==================== ATOMIC JSON & STATE MANAGEMENT ====================
@@ -160,7 +257,6 @@ def save_state(state: dict):
 
 
 def load_cached_store() -> dict:
-    """Return cached store metadata if it matches configured coords/flag and is within TTL."""
     cache = load_json(STORE_CACHE_FILE, {})
     if not isinstance(cache, dict):
         return {}
@@ -185,6 +281,26 @@ def save_cached_store(store_id: str, store_ids: str):
         'store_ids': store_ids,
         'updated_at': time.time(),
     })
+
+
+def item_matches_rule(item: dict, rule: dict) -> bool:
+    """Apply per-subcategory discount rules and Green Tea > 85% override."""
+    if item.get('outOfStock'):
+        return False
+
+    price = float(item.get('price', 999))
+    discount = float(item.get('discount', 0))
+    if price <= 5:
+        return True
+
+    lower_name = str(item.get('name', '')).lower()
+    green_tea_gt = rule.get('green_tea_gt')
+    if green_tea_gt is not None and ('green tea' in lower_name or 'greentea' in lower_name):
+        return discount > float(green_tea_gt)
+
+    if 'min_discount_gt' in rule:
+        return discount > float(rule['min_discount_gt'])
+    return discount >= float(rule.get('min_discount_ge', MIN_DISCOUNT_PERCENT))
 
 
 # ==================== TELEGRAM NOTIFIER ====================
@@ -221,8 +337,7 @@ def send_telegram_message(text: str) -> bool:
 def notify_deals(deals: list, item_ids: list) -> set:
     """
     Send deals to Telegram without images, packed into <=3800 char messages.
-    Returns the set of item_ids whose Telegram message chunk succeeded, so partial
-    failures never re-send already-delivered alerts.
+    Returns the set of item_ids whose Telegram message chunk succeeded.
     """
     if not deals:
         log("[i] No new deals to notify.")
@@ -470,7 +585,7 @@ __COMMON_HELPERS__
 }
 """.replace("__COMMON_HELPERS__", JS_COMMON_HELPERS)
 
-JS_BLOCKBUSTER_SCRIPT = r"""
+JS_SUBCATEGORY_SCRIPT = r"""
 async (args) => {
   const { maxPages, latitude, longitude, categoryId, subcategoryId, storeId: argStoreId, storeIds: argStoreIds, appVersion, compatibleComponents, fallbackStoreId } = args || {};
 __COMMON_HELPERS__
@@ -694,149 +809,176 @@ __COMMON_HELPERS__
 """.replace("__COMMON_HELPERS__", JS_COMMON_HELPERS)
 
 
-# ==================== SCANNER ====================
+# ==================== PERSISTENT PLAYWRIGHT SESSION ====================
 
-async def scan_top_picks(max_pages: int = None) -> tuple:
-    """
-    Scan Blockbuster Top Picks only (1 API call by default when store_cache.json is warm).
-    Returns (deals_list, scan_succeeded_bool).
-    """
-    max_pages = max_pages or PAGES_PER_BLOCKBUSTER
-    log("\n==================================================")
-    log("🚀 Launching Headless Chrome — Blockbuster Top Picks Only")
-    log(f"   Max Pages: {max_pages} | Min Discount: {MIN_DISCOUNT_PERCENT}% | Secondary Stores: {INCLUDE_SECONDARY_STORES}")
-    log("==================================================")
+class ZeptoSession:
+    """Manages a persistent headless Chrome context across daemon cycles."""
 
-    profile_dir = BASE_DIR / 'chrome_profile'
-    cached_store = load_cached_store()
+    def __init__(self, profile_dir: Path):
+        self.profile_dir = profile_dir
+        self._pw = None
+        self.context = None
+        self.page = None
+        self.started_at = 0.0
 
-    async with async_playwright() as p:
-        context = None
+    def needs_recycle(self) -> bool:
+        if self.context is None or self.page is None or self.page.is_closed():
+            return True
+        return (time.time() - self.started_at) >= BROWSER_RECYCLE_SECONDS
+
+    async def start(self) -> bool:
+        await self.close()
+        cleanup_stale_chrome_profile(self.profile_dir)
+
+        log("🚀 Launching Headless Chrome session...")
+        self._pw = await async_playwright().start()
+        self.context = await self._pw.chromium.launch_persistent_context(
+            user_data_dir=str(self.profile_dir),
+            channel='chrome',
+            headless=True,
+            args=[
+                '--disable-blink-features=AutomationControlled',
+                '--no-sandbox',
+                '--disable-dev-shm-usage',
+                '--disable-gpu'
+            ],
+            viewport={'width': 1366, 'height': 768},
+            geolocation={'latitude': USER_LATITUDE, 'longitude': USER_LONGITUDE},
+            permissions=['geolocation']
+        )
+        self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
+
         try:
-            cleanup_stale_chrome_profile(profile_dir)
+            raw_ua = await self.page.evaluate("() => navigator.userAgent")
+            real_ua = raw_ua.replace("HeadlessChrome/", "Chrome/")
+            cdp = await self.context.new_cdp_session(self.page)
+            await cdp.send("Network.setUserAgentOverride", {"userAgent": real_ua})
+        except Exception as ue:
+            log(f"  [!] Warning setting native Chrome UA: {ue}")
 
-            context = await p.chromium.launch_persistent_context(
-                user_data_dir=str(profile_dir),
-                channel='chrome',
-                headless=True,
-                args=[
-                    '--disable-blink-features=AutomationControlled',
-                    '--no-sandbox',
-                    '--disable-dev-shm-usage',
-                    '--disable-gpu'
-                ],
-                viewport={'width': 1366, 'height': 768},
-                geolocation={'latitude': USER_LATITUDE, 'longitude': USER_LONGITUDE},
-                permissions=['geolocation']
-            )
+        def on_response(resp):
+            if 'bff-gateway.zepto.com' in resp.url and resp.status >= 400:
+                ra = resp.headers.get('retry-after')
+                acao = resp.headers.get('access-control-allow-origin')
+                log(f"  [NET] {resp.request.method} {resp.url.split('?')[0]} -> HTTP {resp.status} (retry-after={ra}, acao={acao})")
 
-            page = context.pages[0] if context.pages else await context.new_page()
+        def on_request_failed(req):
+            if 'bff-gateway.zepto.com' in req.url:
+                log(f"  [NET] FAILED {req.method} {req.url.split('?')[0]} ({req.failure})")
 
-            # Match the installed Chrome version cleanly instead of hardcoding Chrome/131 or leaking HeadlessChrome
+        self.page.on('response', on_response)
+        self.page.on('requestfailed', on_request_failed)
+
+        log("  [i] Navigating to zepto.com to acquire session & AWS WAF cookies...")
+        for nav_attempt in range(2):
             try:
-                raw_ua = await page.evaluate("() => navigator.userAgent")
-                real_ua = raw_ua.replace("HeadlessChrome/", "Chrome/")
-                cdp = await context.new_cdp_session(page)
-                await cdp.send("Network.setUserAgentOverride", {"userAgent": real_ua})
-            except Exception as ue:
-                log(f"  [!] Warning setting native Chrome UA: {ue}")
+                await self.page.goto('https://www.zepto.com', wait_until='domcontentloaded', timeout=30000)
+                if 'zepto.com' in self.page.url and 'chrome-error' not in self.page.url:
+                    break
+            except Exception as e:
+                log(f"  [!] Navigation attempt {nav_attempt + 1} warning: {e}")
+                if nav_attempt == 0:
+                    await asyncio.sleep(3)
 
-            # Network listeners reveal real HTTP status codes & Retry-After even when CORS hides them from fetch()
-            def on_response(resp):
-                if 'bff-gateway.zepto.com' in resp.url and resp.status >= 400:
-                    ra = resp.headers.get('retry-after')
-                    acao = resp.headers.get('access-control-allow-origin')
-                    log(f"  [NET] {resp.request.method} {resp.url.split('?')[0]} -> HTTP {resp.status} (retry-after={ra}, acao={acao})")
+        if 'zepto.com' not in self.page.url or 'chrome-error' in self.page.url:
+            log(f"  ✖ Failed to load zepto.com cleanly (url={self.page.url}).")
+            await self.close()
+            return False
 
-            def on_request_failed(req):
-                if 'bff-gateway.zepto.com' in req.url:
-                    log(f"  [NET] FAILED {req.method} {req.url.split('?')[0]} ({req.failure})")
-
-            page.on('response', on_response)
-            page.on('requestfailed', on_request_failed)
-
-            log("[1/2] Navigating to zepto.com to acquire session & solve AWS WAF...")
-            for nav_attempt in range(2):
-                try:
-                    await page.goto('https://www.zepto.com', wait_until='domcontentloaded', timeout=30000)
-                    if 'zepto.com' in page.url and 'chrome-error' not in page.url:
-                        break
-                except Exception as e:
-                    log(f"  [!] Navigation attempt {nav_attempt + 1} warning: {e}")
-                    if nav_attempt == 0:
-                        await asyncio.sleep(3)
-
-            if 'zepto.com' not in page.url or 'chrome-error' in page.url:
-                log(f"  ✖ Failed to load zepto.com cleanly (url={page.url}). Aborting run.")
-                return [], False
-
-            cookie_ready = False
-            for i in range(12):
-                await page.wait_for_timeout(1000)
-                try:
-                    ctx_cookie_names = {c['name'] for c in await context.cookies()}
-                    if 'XSRF-TOKEN' in ctx_cookie_names or 'csrfSecret' in ctx_cookie_names:
-                        cookie_ready = True
-                        log(f"  ✔ Zepto session cookies ready (after {i + 1}s).")
-                        break
-                except Exception:
-                    continue
-
-            if not cookie_ready:
-                log("  ⚠ Session cookies not detected after 12s; continuing with fallback headers.")
-
+        cookie_ready = False
+        for i in range(12):
+            await self.page.wait_for_timeout(1000)
             try:
-                await page.wait_for_load_state('load', timeout=8000)
+                names = {c['name'] for c in await self.context.cookies()}
+                if 'XSRF-TOKEN' in names or 'csrfSecret' in names:
+                    cookie_ready = True
+                    log(f"  ✔ Zepto session cookies ready (after {i + 1}s).")
+                    break
             except Exception:
-                pass
-            await asyncio.sleep(2.0)
+                continue
 
-            # Use cached store IDs whenever fresh so normal runs make strictly 1 API call
-            if cached_store:
-                resolved_store_id = cached_store['store_id']
-                resolved_store_ids = cached_store.get('store_ids') or resolved_store_id
-                log(f"  ✔ Using cached store: {resolved_store_id} (store_ids: {resolved_store_ids})")
-            else:
-                resolved_store_id = FALLBACK_STORE_ID
-                resolved_store_ids = FALLBACK_STORE_ID
-                log("  [i] Store cache miss/expired; resolving serviceable store ID once...")
-                for attempt in range(2):
-                    try:
-                        res = await page.evaluate(JS_RESOLVE_STORE_SCRIPT, {
-                            'latitude': USER_LATITUDE,
-                            'longitude': USER_LONGITUDE,
-                            'appVersion': APP_VERSION,
-                            'compatibleComponents': COMPATIBLE_COMPONENTS,
-                            'includeSecondary': INCLUDE_SECONDARY_STORES,
-                            'fallbackStoreId': FALLBACK_STORE_ID
-                        })
-                        if isinstance(res, dict) and res.get('storeId'):
-                            resolved_store_id = res['storeId']
-                            resolved_store_ids = res.get('storeIds') or resolved_store_id
-                            if res.get('ok'):
-                                save_cached_store(resolved_store_id, resolved_store_ids)
-                                log(f"  ✔ Resolved & cached store: {resolved_store_id} (store_ids: {resolved_store_ids})")
-                            else:
-                                log(f"  ⚠ Store resolve degraded ({res.get('status') or res.get('error')}); using {resolved_store_ids} without caching.")
-                            break
-                    except Exception as e:
-                        if attempt == 0:
-                            await asyncio.sleep(2.5)
-                        else:
-                            log(f"  [!] Store resolve failed ({e}); using fallback store.")
+        if not cookie_ready:
+            log("  ⚠ Session cookies not detected after 12s; continuing with fallback headers.")
 
-            log(f"\n[2/2] Fetching 🔥 Blockbuster Deals — Top Picks (≤{max_pages} page(s))...")
-            bb_result = {}
+        try:
+            await self.page.wait_for_load_state('load', timeout=8000)
+        except Exception:
+            pass
+        await asyncio.sleep(2.0)
+
+        self.started_at = time.time()
+        return True
+
+    async def ensure_ready(self) -> bool:
+        if self.needs_recycle():
+            return await self.start()
+        return True
+
+    async def resolve_store_ids(self) -> tuple:
+        cached = load_cached_store()
+        if cached:
+            sid = cached['store_id']
+            sids = cached.get('store_ids') or sid
+            log(f"  ✔ Using cached store: {sid} (store_ids: {sids})")
+            return sid, sids
+
+        log("  [i] Store cache miss/expired; resolving serviceable store ID...")
+        for attempt in range(2):
+            try:
+                res = await self.page.evaluate(JS_RESOLVE_STORE_SCRIPT, {
+                    'latitude': USER_LATITUDE,
+                    'longitude': USER_LONGITUDE,
+                    'appVersion': APP_VERSION,
+                    'compatibleComponents': COMPATIBLE_COMPONENTS,
+                    'includeSecondary': INCLUDE_SECONDARY_STORES,
+                    'fallbackStoreId': FALLBACK_STORE_ID
+                })
+                if isinstance(res, dict) and res.get('storeId'):
+                    sid = res['storeId']
+                    sids = res.get('storeIds') or sid
+                    if res.get('ok'):
+                        save_cached_store(sid, sids)
+                        log(f"  ✔ Resolved & cached store: {sid} (store_ids: {sids})")
+                    else:
+                        log(f"  ⚠ Store resolve degraded ({res.get('status') or res.get('error')}); using {sids} without caching.")
+                    return sid, sids
+            except Exception as e:
+                if attempt == 0:
+                    await asyncio.sleep(2.5)
+                else:
+                    log(f"  [!] Store resolve failed ({e}); using fallback store.")
+        return FALLBACK_STORE_ID, FALLBACK_STORE_ID
+
+    async def scan_watchlist(self) -> tuple:
+        """
+        Scan Blockbuster Top Picks + all configured main subcategories sequentially.
+        Returns (deals_list, scan_succeeded_bool, hit_rate_limit_bool).
+        """
+        if not await self.ensure_ready():
+            return [], False, False
+
+        store_id, store_ids = await self.resolve_store_ids()
+        all_deals = []
+        seen_keys = set()
+        any_pages_fetched = 0
+        hit_rate_limit = False
+
+        log(f"\nScanning watchlist ({len(WATCHLIST)} entries, gentle sequential pacing)...")
+        for idx, rule in enumerate(WATCHLIST, start=1):
+            label = rule['label']
+            max_pages = rule.get('max_pages', PAGES_PER_SUBCATEGORY)
+            result = {}
+
             for attempt in range(2):
                 try:
-                    bb_result = await page.evaluate(JS_BLOCKBUSTER_SCRIPT, {
+                    result = await self.page.evaluate(JS_SUBCATEGORY_SCRIPT, {
                         'maxPages': max_pages,
                         'latitude': USER_LATITUDE,
                         'longitude': USER_LONGITUDE,
-                        'categoryId': BLOCKBUSTER_CATEGORY_ID,
-                        'subcategoryId': BLOCKBUSTER_TOP_PICKS_SCID,
-                        'storeId': resolved_store_id,
-                        'storeIds': resolved_store_ids,
+                        'categoryId': rule['category_id'],
+                        'subcategoryId': rule['subcategory_id'],
+                        'storeId': store_id,
+                        'storeIds': store_ids,
                         'appVersion': APP_VERSION,
                         'compatibleComponents': COMPATIBLE_COMPONENTS,
                         'fallbackStoreId': FALLBACK_STORE_ID
@@ -844,78 +986,74 @@ async def scan_top_picks(max_pages: int = None) -> tuple:
                     break
                 except Exception as e:
                     if attempt == 0 and 'Execution context was destroyed' in str(e):
-                        log(f"  [!] Page navigated during eval; retrying once ({e})...")
+                        log(f"  [!] Page navigated during eval on \"{label}\"; retrying once...")
                         await asyncio.sleep(2.5)
                         continue
-                    log(f"  ✖ Error fetching Blockbuster Top Picks: {e}")
-                    return [], False
+                    log(f"  ✖ Error fetching \"{label}\": {e}")
+                    result = {'errorStatus': str(e), 'pagesFetched': 0, 'products': [], 'rawCount': 0}
+                    break
 
-            if not isinstance(bb_result, dict):
-                log("  ✖ Unexpected empty response from Blockbuster Top Picks.")
-                return [], False
+            if not isinstance(result, dict):
+                log(f"  [{idx:02d}/{len(WATCHLIST):02d}] {label}: empty response")
+                continue
 
-            bb_products = bb_result.get('products', [])
-            raw_count = bb_result.get('rawCount', 0)
-            pages_fetched = bb_result.get('pagesFetched', 0)
-            err_status = bb_result.get('errorStatus')
-            retry_after = bb_result.get('retryAfter')
+            products = result.get('products', [])
+            raw_count = result.get('rawCount', 0)
+            pages_fetched = result.get('pagesFetched', 0)
+            err_status = result.get('errorStatus')
+            retry_after = result.get('retryAfter')
+            any_pages_fetched += pages_fetched
 
-            if err_status:
-                extra = f", retry-after={retry_after}" if retry_after else ""
-                log(f"  ✖ Blockbuster Top Picks stopped with error: {err_status}{extra}")
-                if pages_fetched == 0:
-                    return [], False
-
-            in_stock = [it for it in bb_products if not it.get('outOfStock')]
+            in_stock = [it for it in products if not it.get('outOfStock')]
             top_discounts = sorted((it.get('discount', 0) for it in in_stock), reverse=True)[:5]
-            log(f"  ✔ Fetched {pages_fetched} page(s): {raw_count} raw items, {len(in_stock)} in-stock (top discounts: {top_discounts})")
 
-            deals = []
-            seen_keys = set()
+            matched_count = 0
             for item in in_stock:
-                price = item.get('price', 999)
-                discount = item.get('discount', 0)
-                if discount >= MIN_DISCOUNT_PERCENT or price <= 5:
+                if item_matches_rule(item, rule):
                     dedup_key = str(item.get('id') or item.get('url') or item['name'])
                     if dedup_key not in seen_keys:
                         seen_keys.add(dedup_key)
-                        item['category'] = 'Blockbuster — Top Picks'
-                        item['is_blockbuster'] = True
-                        deals.append(item)
+                        item['category'] = label
+                        if rule.get('is_blockbuster'):
+                            item['is_blockbuster'] = True
+                        all_deals.append(item)
+                        matched_count += 1
 
-            log(f"  ✔ {len(deals)} unique in-stock deals match (>= {MIN_DISCOUNT_PERCENT}% off or ≤ ₹5).")
-            return deals, True
+            status_note = ""
+            if err_status:
+                extra = f", retry-after={retry_after}" if retry_after else ""
+                status_note = f" [ERR: {err_status}{extra}]"
+            log(f"  [{idx:02d}/{len(WATCHLIST):02d}] {label}: {pages_fetched}p, {raw_count} raw, {len(in_stock)} in-stock, top={top_discounts}, matches={matched_count}{status_note}")
 
-        finally:
-            if context:
-                try:
-                    await context.close()
-                except Exception as ce:
-                    log(f"[!] Warning closing browser context: {ce}")
+            if err_status == 429 or (isinstance(err_status, str) and '429' in err_status):
+                hit_rate_limit = True
+                log("  ⚠ Rate limit (429) hit; stopping remaining watchlist entries cleanly.")
+                break
+
+            if idx < len(WATCHLIST):
+                await asyncio.sleep(random.uniform(SUBCAT_DELAY_MIN_SEC, SUBCAT_DELAY_MAX_SEC))
+
+        return all_deals, (any_pages_fetched > 0), hit_rate_limit
+
+    async def close(self):
+        if self.context:
+            try:
+                await self.context.close()
+            except Exception as ce:
+                log(f"[!] Warning closing browser context: {ce}")
+        self.context = None
+        self.page = None
+        if self._pw:
+            try:
+                await self._pw.stop()
+            except Exception:
+                pass
+        self._pw = None
 
 
-# ==================== MAIN RUNNER ====================
+# ==================== DEDUP & DISPATCH ====================
 
-def run_once(batch: str = 'TOP', is_test: bool = False):
-    if BOT_PAUSED:
-        log("\n[i] Zepto Quick Scan Bot is PAUSED (BOT_PAUSED=true in .env). Skipping scan.")
-        return
-
-    start_time = datetime.now()
-    log(f"\n[{start_time.strftime('%Y-%m-%d %H:%M:%S')}] Starting Zepto Blockbuster Top Picks scan (arg={batch})...")
-
-    async def _run_with_timeout():
-        return await asyncio.wait_for(scan_top_picks(max_pages=PAGES_PER_BLOCKBUSTER), timeout=180)
-
-    scan_ok = False
-    deals = []
-    try:
-        deals, scan_ok = asyncio.run(_run_with_timeout())
-    except asyncio.TimeoutError:
-        log("[!] Error: scan_top_picks timed out after 180 seconds.")
-    except Exception as e:
-        log(f"[!] Error during scan: {e}")
-
+def process_and_notify(deals: list, scan_ok: bool, start_time: datetime, is_test: bool = False):
     if not scan_ok:
         log(f"⚠ Scan did not succeed; preserving previous {LATEST_RESULTS_FILE.name} and {STATE_FILE.name}.")
         duration = (datetime.now() - start_time).total_seconds()
@@ -924,7 +1062,7 @@ def run_once(batch: str = 'TOP', is_test: bool = False):
 
     deals.sort(key=lambda x: (-x.get('discount', 0), x.get('price', 0)))
     atomic_write_json(LATEST_RESULTS_FILE, deals)
-    log(f"✔ Saved {len(deals)} deals to {LATEST_RESULTS_FILE.name}")
+    log(f"✔ Saved {len(deals)} matching deals to {LATEST_RESULTS_FILE.name}")
 
     state = load_state()
     today_str = datetime.now().strftime("%Y-%m-%d")
@@ -960,7 +1098,6 @@ def run_once(batch: str = 'TOP', is_test: bool = False):
             old_price = float(existing.get('price', price))
 
             if price < old_price:
-                # Price dropped: alert immediately, reset consecutive days and clear mute
                 should_alert = True
                 updated = dict(existing)
                 updated.update({
@@ -986,7 +1123,6 @@ def run_once(batch: str = 'TOP', is_test: bool = False):
                 })
                 silent_updates[item_id] = updated
             else:
-                # Price unchanged
                 muted_until = float(existing.get('muted_until_ts', 0.0))
                 consecutive_days = int(existing.get('consecutive_days_same_price', 1))
 
@@ -1043,43 +1179,84 @@ def run_once(batch: str = 'TOP', is_test: bool = False):
     log(f"✨ Run completed in {duration:.1f}s.")
 
 
-def run_loop(interval_seconds: int = 3600):
+# ==================== RUNNERS ====================
+
+async def async_run_once(batch: str = 'ALL', is_test: bool = False):
+    if BOT_PAUSED:
+        log("\n[i] Zepto Deals Bot is PAUSED (BOT_PAUSED=true in .env). Skipping scan.")
+        return
+
+    start_time = datetime.now()
+    log(f"\n[{start_time.strftime('%Y-%m-%d %H:%M:%S')}] Starting Zepto watchlist scan (arg={batch})...")
+    session = ZeptoSession(BASE_DIR / 'chrome_profile')
+    try:
+        try:
+            deals, scan_ok, _ = await asyncio.wait_for(session.scan_watchlist(), timeout=240)
+        except asyncio.TimeoutError:
+            log("[!] Error: scan_watchlist timed out after 240 seconds.")
+            deals, scan_ok = [], False
+        except Exception as e:
+            log(f"[!] Error during scan: {e}")
+            deals, scan_ok = [], False
+        process_and_notify(deals, scan_ok, start_time, is_test=is_test)
+    finally:
+        await session.close()
+
+
+async def async_run_loop(interval_seconds: int = 3600):
     log("\n==================================================")
-    log("🕒 Zepto Blockbuster Top Picks Daemon Started")
-    log(f"   Interval: Every {interval_seconds // 60} minutes ({interval_seconds}s)")
+    log("🕒 Zepto Deals Persistent Daemon Started")
+    log(f"   Watchlist: {len(WATCHLIST)} entries | Interval: Every {interval_seconds // 60} min ({interval_seconds}s)")
+    log(f"   Browser recycle: Every {BROWSER_RECYCLE_SECONDS // 3600}h")
     log("==================================================")
 
-    while True:
-        try:
-            run_once()
-        except KeyboardInterrupt:
-            log("\nDaemon stopped by user.")
-            break
-        except Exception as e:
-            log(f"\n[!] Unexpected error during run: {e}")
+    session = ZeptoSession(BASE_DIR / 'chrome_profile')
+    try:
+        while True:
+            if BOT_PAUSED:
+                log("[i] Bot is paused (BOT_PAUSED=true). Sleeping...")
+            else:
+                start_time = datetime.now()
+                log(f"\n[{start_time.strftime('%Y-%m-%d %H:%M:%S')}] Daemon cycle started...")
+                hit_rl = False
+                try:
+                    deals, scan_ok, hit_rl = await asyncio.wait_for(session.scan_watchlist(), timeout=240)
+                except asyncio.TimeoutError:
+                    log("[!] Cycle timed out after 240s; recycling browser before next run.")
+                    deals, scan_ok = [], False
+                    await session.close()
+                except Exception as e:
+                    log(f"[!] Cycle error: {e}; recycling browser before next run.")
+                    deals, scan_ok = [], False
+                    await session.close()
 
-        log(f"\nSleeping for {interval_seconds // 60} minutes until next scan...")
-        try:
-            time.sleep(interval_seconds)
-        except KeyboardInterrupt:
-            log("\nDaemon stopped by user.")
-            break
+                process_and_notify(deals, scan_ok, start_time, is_test=False)
+
+                if hit_rl:
+                    log("[i] Cooldown active after 429; waiting full interval before next cycle.")
+
+            log(f"Sleeping {interval_seconds // 60} minutes until next cycle...")
+            await asyncio.sleep(interval_seconds)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        log("\nDaemon stopped by user.")
+    finally:
+        await session.close()
 
 
 def main():
     try:
-        parser = argparse.ArgumentParser(description="Zepto Blockbuster Top Picks Telegram Bot (Headless)")
+        parser = argparse.ArgumentParser(description="Zepto Deals Watchlist Telegram Bot (Headless)")
         # Keep --batch accepted for backward compatibility with existing scheduled tasks
-        parser.add_argument('--batch', default='TOP', help="Legacy option (bot now scans Blockbuster Top Picks only)")
+        parser.add_argument('--batch', default='ALL', help="Legacy option (bot scans full curated watchlist)")
         parser.add_argument('--test', action='store_true', help="Dry-run scan without sending Telegram alerts")
-        parser.add_argument('--loop', action='store_true', help="Run continuously in background")
+        parser.add_argument('--loop', action='store_true', help="Run persistent Playwright daemon continuously")
         parser.add_argument('--interval', type=int, default=3600, help="Interval in seconds for --loop (default: 3600)")
         args = parser.parse_args()
 
         if args.loop:
-            run_loop(interval_seconds=args.interval)
+            asyncio.run(async_run_loop(interval_seconds=args.interval))
         else:
-            run_once(batch=args.batch, is_test=args.test)
+            asyncio.run(async_run_once(batch=args.batch, is_test=args.test))
     except BaseException as e:
         if isinstance(e, SystemExit) and e.code == 0:
             return

@@ -26,17 +26,17 @@ if (-not (Test-Path $PythonwExe)) {
 }
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  Configuring Zepto Quick Scan Dual Batch Tasks (:02 & :32) " -ForegroundColor Cyan
+Write-Host "  Configuring Zepto Deals Hourly Task (:02 of every hour)   " -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host "  Script:     $ScriptPath"
 Write-Host "  Python:     $PythonwExe (Background/Silent, No Command Prompt)"
 Write-Host "  WorkingDir: $ScriptDir"
 Write-Host ""
 
-# 1. Delete legacy single task if present
-Write-Host "[1/3] Removing legacy or duplicate tasks..." -ForegroundColor Yellow
-$legacyTasks = @("ZeptoQuickScanBot", "ZeptoQuickScanBot_BatchA", "ZeptoQuickScanBot_BatchB")
-foreach ($tname in $legacyTasks) {
+# 1. Remove legacy batch tasks and any prior single task
+Write-Host "[1/2] Removing legacy or duplicate tasks..." -ForegroundColor Yellow
+$oldTasks = @("ZeptoQuickScanBot", "ZeptoQuickScanBot_BatchA", "ZeptoQuickScanBot_BatchB")
+foreach ($tname in $oldTasks) {
     try {
         Unregister-ScheduledTask -TaskName $tname -Confirm:$false -ErrorAction SilentlyContinue
     } catch {}
@@ -46,7 +46,7 @@ foreach ($tname in $legacyTasks) {
     Write-Host "  ✔ Cleared '$tname'" -ForegroundColor Gray
 }
 
-# Settings shared across both batches
+# Settings
 $Settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
@@ -55,79 +55,41 @@ $Settings = New-ScheduledTaskSettingsSet `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 10) `
     -Hidden
 
+# 2. Register single hourly task at :02 of every hour
 $now = Get-Date
-
-# ------------------------------------------------------------
-# 2. Configure Batch A: Staples & Groceries (:02 of every hour)
-# ------------------------------------------------------------
-$startAtA = Get-Date -Hour $now.Hour -Minute 2 -Second 0
-if ($startAtA -le $now) {
-    $startAtA = $startAtA.AddHours(1)
+$startAt = Get-Date -Hour $now.Hour -Minute 2 -Second 0
+if ($startAt -le $now) {
+    $startAt = $startAt.AddHours(1)
 }
 
-$ActionA = New-ScheduledTaskAction -Execute $PythonwExe -Argument "`"$ScriptPath`" --batch A" -WorkingDirectory $ScriptDir
-$TriggerA = New-ScheduledTaskTrigger -Once -At $startAtA -RepetitionInterval (New-TimeSpan -Hours 1) -RepetitionDuration (New-TimeSpan -Days 3650)
+$Action = New-ScheduledTaskAction -Execute $PythonwExe -Argument "`"$ScriptPath`"" -WorkingDirectory $ScriptDir
+$Trigger = New-ScheduledTaskTrigger -Once -At $startAt -RepetitionInterval (New-TimeSpan -Hours 1) -RepetitionDuration (New-TimeSpan -Days 3650)
 
-Write-Host "`n[2/3] Registering 'ZeptoQuickScanBot_BatchA' (:02 minute mark)..." -ForegroundColor Cyan
-$registeredA = $false
+Write-Host "`n[2/2] Registering 'ZeptoQuickScanBot' (:02 minute mark, every hour)..." -ForegroundColor Cyan
+$registered = $false
 try {
-    Register-ScheduledTask -TaskName 'ZeptoQuickScanBot_BatchA' `
-        -Action $ActionA `
-        -Trigger $TriggerA `
+    Register-ScheduledTask -TaskName 'ZeptoQuickScanBot' `
+        -Action $Action `
+        -Trigger $Trigger `
         -Settings $Settings `
-        -Description "Zepto Quick Scan Hourly Deals: Batch A (Staples & Groceries at :02)" -Force | Out-Null
-    $registeredA = $true
+        -Description "Zepto Deals Hourly Watchlist Scan (at :02 of every hour)" -Force | Out-Null
+    $registered = $true
 } catch {
-    Write-Host "[!] Register-ScheduledTask warning for Batch A: $($_.Exception.Message). Trying schtasks..." -ForegroundColor Yellow
+    Write-Host "[!] Register-ScheduledTask warning: $($_.Exception.Message). Trying schtasks..." -ForegroundColor Yellow
     try {
-        & schtasks /Create /TN "ZeptoQuickScanBot_BatchA" /SC HOURLY /MO 1 /ST $startAtA.ToString("HH:mm") /TR "`"$PythonwExe`" `"$ScriptPath`" --batch A" /F 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0) { $registeredA = $true }
+        & schtasks /Create /TN "ZeptoQuickScanBot" /SC HOURLY /MO 1 /ST $startAt.ToString("HH:mm") /TR "`"$PythonwExe`" `"$ScriptPath`"" /F 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { $registered = $true }
     } catch {}
 }
 
-if ($registeredA) {
-    Write-Host "  ✔ Batch A registered successfully! Next run: $($startAtA.ToString('yyyy-MM-dd HH:mm:ss'))" -ForegroundColor Green
+if ($registered) {
+    Write-Host "  ✔ 'ZeptoQuickScanBot' registered! Next run: $($startAt.ToString('yyyy-MM-dd HH:mm:ss'))" -ForegroundColor Green
 } else {
-    Write-Host "  ✖ Failed to register Batch A." -ForegroundColor Red
-}
-
-# ------------------------------------------------------------
-# 3. Configure Batch B: Personal Care & Home (:32 of every hour)
-# ------------------------------------------------------------
-$startAtB = Get-Date -Hour $now.Hour -Minute 32 -Second 0
-if ($startAtB -le $now) {
-    $startAtB = $startAtB.AddHours(1)
-}
-
-$ActionB = New-ScheduledTaskAction -Execute $PythonwExe -Argument "`"$ScriptPath`" --batch B" -WorkingDirectory $ScriptDir
-$TriggerB = New-ScheduledTaskTrigger -Once -At $startAtB -RepetitionInterval (New-TimeSpan -Hours 1) -RepetitionDuration (New-TimeSpan -Days 3650)
-
-Write-Host "`n[3/3] Registering 'ZeptoQuickScanBot_BatchB' (:32 minute mark)..." -ForegroundColor Cyan
-$registeredB = $false
-try {
-    Register-ScheduledTask -TaskName 'ZeptoQuickScanBot_BatchB' `
-        -Action $ActionB `
-        -Trigger $TriggerB `
-        -Settings $Settings `
-        -Description "Zepto Quick Scan Hourly Deals: Batch B (Personal Care & Home at :32)" -Force | Out-Null
-    $registeredB = $true
-} catch {
-    Write-Host "[!] Register-ScheduledTask warning for Batch B: $($_.Exception.Message). Trying schtasks..." -ForegroundColor Yellow
-    try {
-        & schtasks /Create /TN "ZeptoQuickScanBot_BatchB" /SC HOURLY /MO 1 /ST $startAtB.ToString("HH:mm") /TR "`"$PythonwExe`" `"$ScriptPath`" --batch B" /F 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0) { $registeredB = $true }
-    } catch {}
-}
-
-if ($registeredB) {
-    Write-Host "  ✔ Batch B registered successfully! Next run: $($startAtB.ToString('yyyy-MM-dd HH:mm:ss'))" -ForegroundColor Green
-} else {
-    Write-Host "  ✖ Failed to register Batch B." -ForegroundColor Red
+    Write-Host "  ✖ Failed to register 'ZeptoQuickScanBot'." -ForegroundColor Red
 }
 
 Write-Host "`n============================================================" -ForegroundColor Cyan
 Write-Host "  Current Task Scheduler Status" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 Get-ScheduledTask -TaskName 'ZeptoQuickScanBot*' -ErrorAction SilentlyContinue | Format-Table TaskName, State
-Get-ScheduledTaskInfo -TaskName 'ZeptoQuickScanBot_BatchA' -ErrorAction SilentlyContinue | Format-List TaskName, NextRunTime, LastRunTime
-Get-ScheduledTaskInfo -TaskName 'ZeptoQuickScanBot_BatchB' -ErrorAction SilentlyContinue | Format-List TaskName, NextRunTime, LastRunTime
+Get-ScheduledTaskInfo -TaskName 'ZeptoQuickScanBot' -ErrorAction SilentlyContinue | Format-List TaskName, NextRunTime, LastRunTime
